@@ -205,6 +205,26 @@ class EmitterLibrary:
         out.sort(key=lambda t: t[1])
         return out
 
+    def feature_z(self, fp: Fingerprint, emitter_id: str) -> dict:
+        """Each shared feature's z-score against one emitter, with the same
+        spreads `distances` uses — the reason behind a distance, feature by
+        feature (an open-set check reads it: one feature far off is a
+        stranger even when the RMS over all of them is small)."""
+        em = self.emitters[emitter_id]
+        x = fp.vector()
+        pooled = self._pooled_var(fp.profile)
+        floors = np.array([FLOORS[nm] for nm in NAMES]) ** 2
+        n = np.asarray(em.n, dtype=np.float64)
+        own = em.var()
+        var = np.where((n >= MIN_OWN) & np.isfinite(own), own, pooled)
+        var = np.where(np.isfinite(var), var, 0.0) + floors
+        var = var * (1.0 + 1.0 / np.maximum(n, 1))
+        out = {}
+        for j, nm in enumerate(NAMES):
+            if math.isfinite(x[j]) and n[j] > 0:
+                out[nm] = float((x[j] - em.mean[j]) / math.sqrt(var[j]))
+        return out
+
     def default_threshold(self, k: int) -> float:
         from scipy.stats import chi2
         k = max(int(k), 1)
