@@ -11,9 +11,11 @@ cut's analysis.json whether or not a tool ran; when the host passes a
 `runner(iq, fs, meta) -> dict`, it is run on the chosen input and its result
 is stored with the route, so a cut tells its whole story.
 
-    the class's own tools   classes.tools_for(cls): DSD for P25/DMR/NXDN, the
-                            pager decoder, multimon, ADS-B, LTE/NR search, and
-                            the NFM / WFM / AM / SSB demodulators
+    the class's own tools   classes.tools_for(cls): ATK's P25/DMR/NXDN decoders,
+                            its POCSAG/FLEX pager decoder, its data-mode
+                            decoders (tones, APRS, EAS, selcall, caller ID),
+                            its Mode S / UAT decoders, the LTE / NR searches,
+                            and the NFM / WFM / AM / SSB demodulators
     always                  bench (pulse, PRI, intra-pulse), df (atkdf — on
                             the cut itself when it holds all five Kraken
                             channels), ask (point-and-ask with the analysis

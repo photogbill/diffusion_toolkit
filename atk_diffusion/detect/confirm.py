@@ -8,6 +8,12 @@ path — and a decode upgrades the track to Confirmed, with the decoded content
 attached. Disagreement (classifier says DMR, DSD decodes P25) is shown as
 disagreement, and the decoder wins the label."*
 
+(The plan's words, 2026-10. Since then every one of those decoders is ATK's
+own: its P25/DMR/NXDN decoders — dsd-neo only voices AMBE+2 without a DVSI
+chip — its POCSAG/FLEX decoder, its data-mode decoders in place of
+multimon-ng, and its Mode S / UAT decoders in place of dump1090. The keys
+"dsd" and "multimon" are kept; `classes.DECODERS` labels say what runs.)
+
 THE TOOLKIT OWNS THE RULES; ATK OWNS THE DECODERS. The registry maps a
 decoder key of the class table (`classes.DECODERS`) to a callable the host
 supplies:
@@ -104,7 +110,8 @@ class Confirmer:
         return [k for k in self.confirming_decoders(cls) if k in self.registry]
 
     def describe(self, cls: str) -> str:
-        """'DMR can be confirmed by dsd-neo (P25 / DMR / NXDN) — available.'"""
+        """'DMR can be confirmed by ATK's digital voice decoders (P25 / DMR /
+        NXDN) — available.'"""
         c = _classes.get(cls)
         name = c.label if c else (cls or "an unclassified signal")
         keys = self.confirming_decoders(cls)

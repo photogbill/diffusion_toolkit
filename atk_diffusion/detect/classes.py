@@ -34,12 +34,18 @@ FAMILY_WORDS = {"fm": "FM-like", "am": "AM-like", "fsk": "FSK",
 #: Route step use. `confirms` = a successful run upgrades Proposed to
 #: Confirmed (§5); a demodulator only produces audio and confirms nothing.
 DECODERS = {
-    "dsd":        {"label": "dsd-neo (P25 / DMR / NXDN)", "confirms": True},
+    #: 2026-11-28: the labels say what ATK actually runs. "dsd" is ATK's own
+    #: P25 / DMR / NXDN decoders (dsd-neo only voices AMBE+2 without a DVSI
+    #: chip); "multimon" is ATK's own data-mode decoders (multimon-ng is gone)
+    #: — the keys are kept so recorded routes and the confirmer still match.
+    "dsd":        {"label": "ATK's digital voice decoders (P25 / DMR / NXDN)",
+                   "confirms": True},
     "pager":      {"label": "ATK's pager decoder (POCSAG / FLEX)", "confirms": True},
-    "multimon":   {"label": "multimon-ng", "confirms": True},
-    "adsb":       {"label": "the ADS-B path (dump1090)", "confirms": True},
-    "lte_search": {"label": "ATK's LTE cell search (PSS/SSS)", "confirms": True},
-    "nr_search":  {"label": "ATK's 5G NR SSB search", "confirms": True},
+    "multimon":   {"label": "ATK's data-mode decoders (tones, APRS, EAS, selcall, "
+                          "caller ID)", "confirms": True},
+    "adsb":       {"label": "ATK's Mode S / ADS-B and UAT decoders", "confirms": True},
+    "lte_search": {"label": "ATK's LTE cell search (PSS/SSS, PCI, MIB)", "confirms": True},
+    "nr_search":  {"label": "ATK's 5G NR SSB search (PSS/SSS, PCI)", "confirms": True},
     "nfm":        {"label": "NFM demodulator", "confirms": False},
     "wfm":        {"label": "WFM demodulator", "confirms": False},
     "am":         {"label": "AM demodulator", "confirms": False},
