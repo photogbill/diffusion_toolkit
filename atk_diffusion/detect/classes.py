@@ -82,8 +82,12 @@ class SignalClass:
 _ALL_RX = ("rtlsdr", "krakensdr", "hackrf", "bladerf1", "bladerf2")
 
 CLASSES: tuple[SignalClass, ...] = (
+    # 2026-11-28: APRS, EAS/SAME, selcall, caller ID and the sub-audio tones
+    # are AUDIO on an FM carrier — at RF they are this class, so the data-mode
+    # route ("multimon", ATK's own decoders) is offered here rather than as
+    # RF classes a spectrum classifier could never tell apart from voice.
     SignalClass("nfm_voice", "narrowband FM voice", "fm", 11_000.0,
-                decoders=("nfm",), technology="analog",
+                decoders=("nfm", "multimon"), technology="analog",
                 torchsig=("fm",), native="nfm", profiles=_ALL_RX,
                 notes="amateur, business, analog public safety; no cyclic "
                       "feature of its own — energy and the learned detector "
@@ -116,11 +120,11 @@ CLASSES: tuple[SignalClass, ...] = (
                 profiles=("rtlsdr", "hackrf", "bladerf1", "bladerf2"),
                 notes="PPM squitters, 120 µs; the air picture confirms"),
     SignalClass("fm_broadcast", "broadcast FM", "fm", 200_000.0,
-                decoders=("wfm",), technology="analog", torchsig=("fm",),
-                native="wfm", profiles=_ALL_RX),
+                decoders=("wfm", "multimon"), technology="analog", torchsig=("fm",),
+                native="wfm", profiles=_ALL_RX),                 # EAS on broadcasters
     SignalClass("noaa_wx", "NOAA weather radio", "fm", 12_000.0,
-                decoders=("nfm",), technology="analog", torchsig=("fm",),
-                native="nfm", profiles=_ALL_RX),
+                decoders=("nfm", "multimon"), technology="analog", torchsig=("fm",),
+                native="nfm", profiles=_ALL_RX),                 # EAS / SAME headers
     SignalClass("lora", "LoRa (915 MHz ISM chirps)", "spread", 125_000.0,
                 torchsig=("lora",), native="lora",
                 profiles=("rtlsdr", "hackrf", "bladerf1", "bladerf2"),

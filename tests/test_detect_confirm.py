@@ -65,7 +65,9 @@ def test_a_demodulator_never_confirms_even_when_registered():
     d = _det("nfm_voice")
     res = Confirmer({"nfm": nfm}).confirm(d, IQ, 48e3)
     assert not res.ok and not called and d.state == "proposed"
-    assert "no decoder that can confirm it" in res.why
+    # 2026-11-28: nfm_voice also lists the data-mode decoders ("multimon"),
+    # which CAN confirm — here unregistered, so nothing confirms it
+    assert "no decoder" in res.why and "nfm" not in res.why.split(":")[1]
 
 
 def test_nothing_decoded_stays_proposed_and_says_why():
