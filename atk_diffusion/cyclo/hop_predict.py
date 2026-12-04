@@ -105,20 +105,34 @@ class HopPattern:
         return f"{t}; {o}; {verdict}."
 
 
-def _fit_clock(starts: np.ndarray) -> tuple:
+def _fit_clock(starts: np.ndarray, resolution_s: float = 0.0) -> tuple:
     d = np.diff(np.sort(starts))
     d = d[d > 0]
+    if d.size < 3:
+        return 0.0, 0.0, 0.0
+    d = d[d >= max(float(resolution_s), 1e-9)]
     if d.size < 3:
         return 0.0, 0.0, 0.0
     p0 = float(np.median(d))
     if p0 <= 0:
         return 0.0, 0.0, 0.0
-    # refine over every gap that is a whole number of periods (missed hops)
-    m = np.round(d / p0)
-    ok = (m >= 1) & (np.abs(d / np.maximum(m, 1) - p0) < 0.2 * p0)
-    p = float(np.sum(d[ok]) / np.sum(m[ok])) if ok.any() else p0
-    ang = 2 * np.pi * starts / p
-    phase = (math.atan2(float(np.mean(np.sin(ang))), float(np.mean(np.cos(ang)))) % (2 * np.pi)) * p / (2 * np.pi)
+    # the period from a periodogram of the start times (the pulse-interval
+    # method): |Σ exp(j2π·t/T)| over T — missed hops do not move it and start
+    # jitter averages out (a median gap on starts measured to a 5 ms window,
+    # with a quarter of the hops missing, came out 22.4 ms for 20 — measured).
+    # T/2, T/3 … score as well as T, so the LONGEST near-top T is the period.
+    span = float(starts.max() - starts.min())
+    T = np.exp(np.linspace(np.log(0.4 * p0), np.log(2.5 * p0), 6000))
+    sc = np.abs(np.exp(2j * np.pi * starts[None, :] / T[:, None]).mean(axis=1))
+    top = float(sc.max())
+    cand = np.flatnonzero(sc >= 0.85 * top)
+    p = float(T[cand.max()])
+    # local refine round the chosen peak (the grid is coarse beside the span)
+    fine = np.linspace(p * (1 - 2 * p / max(span, p)), p * (1 + 2 * p / max(span, p)), 801)
+    scf = np.abs(np.exp(2j * np.pi * starts[None, :] / fine[:, None]).mean(axis=1))
+    p = float(fine[int(np.argmax(scf))])
+    z = np.exp(2j * np.pi * starts / p).mean()
+    phase = (math.atan2(z.imag, z.real) % (2 * np.pi)) * p / (2 * np.pi)
     # the period from a straight-line fit of start against slot over every
     # hop (outliers out, twice): a period off by 0.1 % drifts a whole slot in
     # a thousand hops, and following lives on it
@@ -126,7 +140,7 @@ def _fit_clock(starts: np.ndarray) -> tuple:
         k = np.round((starts - phase) / p)
         r = starts - (phase + k * p)
         mad = 1.4826 * np.median(np.abs(r - np.median(r))) + 1e-12
-        ok = np.abs(r - np.median(r)) <= max(3 * mad, 0.02 * p)
+        ok = np.abs(r - np.median(r)) <= max(3 * mad, 0.02 * p, 1.5 * float(resolution_s))
         if ok.sum() < 3 or np.ptp(k[ok]) == 0:
             break
         slope, icpt = np.polyfit(k[ok], starts[ok], 1)
@@ -213,20 +227,22 @@ def learn(hops: list, min_score: float = 0.9, max_jitter_frac: float = 0.15,
           resolution_s: float = 0.0) -> HopPattern:
     """The pattern of one emitter's followed hops [{t0, t1, centre_hz}, …].
     `resolution_s`: how finely the hop starts were measured (the follower's
-    window) — jitter up to half of it is the measurement, not the hopper."""
+    window) — jitter up to 3/4 of it is the measurement, not the hopper."""
     pat = HopPattern()
     if len(hops) < MIN_HOPS:
         pat.notes.append(f"only {len(hops)} hops — at least {MIN_HOPS} are needed")
         return pat
     starts = np.array([h["t0"] for h in hops], float)
     durs = np.array([h["t1"] - h["t0"] for h in hops], float)
-    p, ph, jit = _fit_clock(starts)
+    p, ph, jit = _fit_clock(starts, resolution_s)
     if not p:
         pat.notes.append("no hop clock")
         return pat
     pat.period_s, pat.phase_s, pat.jitter_s = p, ph, jit
     pat.dwell_s = float(min(np.median(durs), p))
-    pat.regular = jit <= max(max_jitter_frac * p, 0.5 * float(resolution_s))
+    # a start measured on a window of resolution r is off by up to r (where
+    # the burst's energy first clears the line) — that is the measurement
+    pat.regular = jit <= max(max_jitter_frac * p, 0.75 * float(resolution_s))
     hopset = sorted({round(float(h["centre_hz"]), 1) for h in hops})
     pat.hopset_hz = hopset
     idx_of = {f: i for i, f in enumerate(hopset)}
@@ -287,5 +303,28 @@ def refine_starts(hops: list, Y: np.ndarray, fs_c: float, window_samples: int) -
         d = dict(h)
         shift = t0 - h["t0"]
         d["t0"], d["t1"] = t0, h["t1"] + shift
+        out.append(d)
+    return out
+
+
+def snap_centres(hops: list, tol_hz: float) -> list:
+    """Measured burst centres wander (a centroid, a few hundred Hz): centres
+    within tol_hz of each other become one channel at their median, so the
+    pattern sees a hopset, not a cloud."""
+    fs_ = sorted(float(h["centre_hz"]) for h in hops)
+    groups, cur = [], [fs_[0]] if fs_ else []
+    for f in fs_[1:]:
+        if f - cur[-1] <= tol_hz:
+            cur.append(f)
+        else:
+            groups.append(cur)
+            cur = [f]
+    if cur:
+        groups.append(cur)
+    reps = [float(np.median(g)) for g in groups]
+    out = []
+    for h in hops:
+        d = dict(h)
+        d["centre_hz"] = round(min(reps, key=lambda r: abs(r - float(h["centre_hz"]))), 1)
         out.append(d)
     return out

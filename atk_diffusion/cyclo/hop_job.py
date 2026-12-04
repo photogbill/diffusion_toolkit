@@ -85,6 +85,16 @@ class HopSpec:
     follow: bool = False
     follow_s: float = 30.0               # how long to follow after learning
     guard_s: float = 0.0                 # each predicted dwell widened by this each side (0: a tenth of a hop)
+    # DF HOPPER (Bill, 2026-12-04): a coherent array (the Kraken) — every
+    # burst between f_lo and f_hi DF'd with its bandwidth measured, or, when
+    # the order is predictable, every hop integrated into one bearing
+    df: bool = False
+    nel: int = 5
+    array: dict = field(default_factory=lambda: {"n": 5, "radius_m": 0.18})
+    f_lo_hz: float = 0.0                 # absolute; both 0 = the usable span
+    f_hi_hz: float = 0.0
+    df_method: str = "bartlett"
+    bearing_deg: float = 70.0            # the scripted array's true bearing
     notes: list = field(default_factory=list)
 
     @classmethod
@@ -562,6 +572,129 @@ LIMITS = ("The hopset must lie inside the span (a 2.4 MS/s receiver sees part of
           "75 % and 69 % of hops followed, against 87 % for one hopper at +3 dB).")
 
 
+def _read_array(spec: HopSpec, should_stop, stdin) -> tuple:
+    """(X (nel, n), fs, center_hz, truth) for the DF Hopper."""
+    from atk_diffusion.cyclo import hop_df as _hd
+    fs, center = float(spec.input_fs), float(spec.center_hz)
+    nel = int(spec.nel)
+    if spec.source == "scripted":
+        man, _g, _w = _hd.make_array(spec.array)
+        X, truth = _hd.scripted_array(fs, float(spec.seconds), center, float(spec.bearing_deg),
+                                      float(spec.snr_db), float(spec.rate_hz), float(spec.hop_rate),
+                                      float(spec.channel_hz), int(spec.hopset_n), spec.order, man,
+                                      int(spec.seed), nel)
+        return X, fs, center, truth
+    if spec.source == "file":
+        from atk_diffusion import sigmf
+        meta = sigmf.read_meta(spec.path)
+        fs = float(sigmf.sample_rate_of(meta))
+        n = int(min(sigmf.num_samples(spec.path, meta), fs * float(spec.max_seconds)))
+        X = np.atleast_2d(np.asarray(sigmf.load(spec.path, 0, n), np.complex64))
+        if X.shape[0] != nel:
+            raise ValueError(f"the recording has {X.shape[0]} channel(s); the DF Hopper needs {nel} "
+                             "coherent ones")
+        return X, fs, float(sigmf.center_of(meta)), None
+    src = stdin or sys.stdin.buffer                         # the Kraken: cf32 × nel interleaved
+    want = int(fs * float(spec.max_seconds)) * 8 * nel
+    parts, got = [], 0
+    while got < want:
+        if should_stop and should_stop():
+            break
+        b = src.read(min(want - got, 8 * nel * int(0.1 * fs)))
+        if not b:
+            break
+        parts.append(b)
+        got += len(b)
+    raw = b"".join(parts)
+    raw = raw[: len(raw) - len(raw) % (8 * nel)]
+    X = np.frombuffer(raw, np.complex64).reshape(-1, nel).T.copy()
+    return X, fs, center, None
+
+
+def run_df(spec: HopSpec, out: Path, stage, should_stop=None, stdin=None) -> dict:
+    """The DF Hopper: every burst between f_lo and f_hi DF'd, its bandwidth
+    measured; the bursts grouped into emitters; the strongest emitter's
+    pattern learned from its own bursts — and when it is predictable, every
+    predicted hop integrated into one bearing."""
+    from atk_diffusion.cyclo import hop_df as _hd
+    from atk_diffusion.cyclo import hop_predict as _hp
+    t_start = time.time()
+    stage("capturing" if spec.source == "stdin" else "loading", "reading the array's channels")
+    X, fs, center, truth = _read_array(spec, should_stop, stdin)
+    secs = X.shape[1] / fs if fs else 0.0
+    man, geo, arr_words = _hd.make_array(spec.array)
+    stage("mapping", f"{X.shape[0]} elements, {secs:,.1f} s — power and covariance per cell", 0.3)
+    cm = _hd.cell_map(X, fs, center, float(spec.f_lo_hz), float(spec.f_hi_hz))
+    stage("bursts", "finding and DF-ing every burst", 0.5)
+    bursts = _hd.df_bursts(cm, man, geo, float(spec.pfa), method=spec.df_method)
+    emitters = _hd.group_emitters(bursts)
+    for em in emitters:
+        em["bw_hz"] = _hd.emitter_bandwidth(cm, [b for b in bursts if b.emitter == em["emitter"]])
+        em["colour"] = _hops.EMITTER_COLOURS[em["emitter"] % len(_hops.EMITTER_COLOURS)]
+    pattern = integrated = None
+    if emitters:
+        mem = [b for b in bursts if b.emitter == 0]
+        hops = _hp.snap_centres([{"t0": b.t0, "t1": b.t1, "centre_hz": b.f_hz} for b in mem],
+                                0.5 * cm.spacing)
+        pat = _hp.learn(hops, resolution_s=cm.window_s)
+        pattern = {"words": pat.words(), "regular": pat.regular, "predictable": pat.predictable,
+                   "model": pat.model, "score": pat.score, "period_s": pat.period_s}
+        if pat.regular and pat.predictable:
+            stage("integrating", "the order is predictable — every hop into one bearing", 0.8)
+            integrated = _hd.df_pattern(cm, pat, man, geo, emitters[0]["bw_hz"], spec.df_method)
+    lo, hi = float(cm.freqs[0] - 0.5 * cm.spacing), float(cm.freqs[-1] + 0.5 * cm.spacing)
+    blist = [{"t0": b.t0, "t1": b.t1, "f_hz": b.f_hz, "bw_hz": b.bw_hz, "theta_deg": b.theta_deg,
+              "sigma_deg": b.sigma_deg, "significance": b.significance, "emitter": b.emitter,
+              "centre_hz": b.f_hz} for b in bursts]
+    if integrated:
+        words = (f"DF Hopper: {len(bursts)} bursts between {lo / 1e6:,.4f} and {hi / 1e6:,.4f} MHz; "
+                 f"emitter 1's order is predictable — {integrated['words']}")
+    elif emitters:
+        e0 = emitters[0]
+        words = (f"DF Hopper: {len(bursts)} bursts between {lo / 1e6:,.4f} and {hi / 1e6:,.4f} MHz, "
+                 f"every one DF'd: " + "; ".join(
+                     f"emitter {e['emitter'] + 1} at {e['theta_deg']:,.1f}° ({e['bursts']} bursts, "
+                     f"scatter ±{e['spread_deg']:,.1f}°, bursts {e['bw_hz'] / 1e3:,.1f} kHz wide)"
+                     for e in emitters[:4])
+                 + (f". Emitter 1's order is not predictable, so each burst stands alone"
+                    if pattern and not pattern["predictable"] else "")
+                 + f" ({e0['bursts']} bursts average to ±{e0['mean_sigma_deg']:,.2f}° if they are one "
+                   "emitter)")
+    else:
+        words = (f"DF Hopper: no burst cleared the line between {lo / 1e6:,.4f} and {hi / 1e6:,.4f} MHz "
+                 f"in {secs:,.1f} s")
+    if truth is not None and bursts:
+        err = np.array([(b.theta_deg - float(spec.bearing_deg) + 180) % 360 - 180 for b in bursts])
+        words += (f". Against the script ({float(spec.bearing_deg):g}°): single bursts "
+                  f"±{float(np.sqrt(np.mean(err ** 2))):,.1f}° rms")
+        if integrated:
+            words += (f", integrated "
+                      f"{(integrated['theta_deg'] - float(spec.bearing_deg) + 180) % 360 - 180:+,.2f}°")
+    floor = np.maximum(np.median(cm.power, axis=0), 1e-30)
+    rows = {"energy": (10 * np.log10(np.maximum(cm.power / floor[None, :], 1e-6))).astype(np.float32),
+            "t": cm.t, "f": cm.freqs}
+    res = {"ok": True, "mode": "df", "words": words, "array": arr_words, "fs": fs, "center_hz": center,
+           "seconds": secs, "channel_hz": cm.spacing, "f_lo_hz": lo, "f_hi_hz": hi,
+           "bursts": blist, "hops": blist, "emitters": emitters, "pattern": pattern,
+           "integrated": integrated, "limits": LIMITS_DF, "elapsed_s": time.time() - t_start,
+           "colour": _sig.METHOD_COLOURS["hops"]}
+    tmp = out / "hops_rows.tmp.npz"
+    with open(tmp, "wb") as fh:
+        np.savez(fh, **rows)
+    os.replace(tmp, out / "hops_rows.npz")
+    _atomic_json(out / "hops_result.json", res)
+    stage("done", words, 1.0)
+    return res
+
+
+LIMITS_DF = ("DF needs a coherent array — the KrakenSDR's five channels, calibrated. Bearings are "
+             "relative to the array's forward axis. Each burst stands alone when the order is not "
+             "predictable (σ from its own snapshots); a predictable order lets every hop add to one "
+             "bearing, even hops too weak to see alone. atkdf's σ keeps a fixed allowance for an "
+             "uncalibrated array model that more hops cannot remove — calibrate the array for that. "
+             "Two hoppers on the same bearing with the same bandwidth read as one emitter.")
+
+
 def run(spec: HopSpec, should_stop=None, stdin=None) -> dict:
     out = Path(spec.out_dir) if spec.out_dir else Path.cwd()
     out.mkdir(parents=True, exist_ok=True)
@@ -573,6 +706,8 @@ def run(spec: HopSpec, should_stop=None, stdin=None) -> dict:
                                                "elapsed_s": time.time() - t_start})
         log.info("hops: %s — %s", name, words)
 
+    if spec.df:
+        return run_df(spec, out, stage, should_stop, stdin)
     truth = None
     extra = None
     if spec.source == "scripted":
