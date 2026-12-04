@@ -610,8 +610,8 @@ def lag_profile(x, fs: float, lags=None, conj: bool = False,
         lags = np.concatenate([[0], np.unique(np.geomspace(1, top, 12)
                                               .astype(int))])
     lags = np.asarray(sorted(set(int(t) for t in lags)), dtype=int)
-    import scipy.fft as sfft
-    m = int(sfft.next_fast_len(n))
+    sfft = _fft_module()
+    m = int(_next_fast_len(n))
     alphas = np.fft.fftshift(np.fft.fftfreq(m, 1.0 / float(fs)))
     best = np.zeros(m)
     for t in lags:
@@ -630,6 +630,35 @@ def lag_profile(x, fs: float, lags=None, conj: bool = False,
         keep = np.abs(alphas) <= float(alpha_max)
         return alphas[keep], best[keep]
     return alphas, best
+
+
+def _fft_module():
+    """scipy.fft when installed (faster, any length), else numpy.fft — the
+    two agree; the fallback keeps the lag profile working where scipy is
+    absent (the multi-waterfall build shell, a minimal install)."""
+    try:
+        import scipy.fft as sfft
+        return sfft
+    except ImportError:
+        return np.fft
+
+
+def _next_fast_len(n: int) -> int:
+    try:
+        import scipy.fft as sfft
+        return int(sfft.next_fast_len(int(n)))
+    except ImportError:
+        m = 1
+        while m < int(n):
+            m <<= 1
+        # a 5-smooth length close to n is as fast as a power of two in numpy
+        best = m
+        for a in (1, 3, 5, 9, 15, 25, 27, 45, 75, 81, 125):
+            c = a
+            while c < int(n):
+                c <<= 1
+            best = min(best, c)
+        return int(best)
 
 
 #: Median of the maximum of ~13 independent Exp(1) variates: `local_ratio`
