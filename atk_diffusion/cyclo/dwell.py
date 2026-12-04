@@ -78,6 +78,14 @@ class DwellSpec:
     speed: float = 0.0                    # 0 = as fast as it computes
     pair: bool = False                    # a second, coherent receiver (M6): cf32x2 input
     pair_common: float = 0.0              # scripted pair: fraction of common noise
+    # two SEPARATE receivers (no shared clock): "independent" aligns every
+    # align_s by the delay × Doppler search (M6's independent receivers)
+    pair_mode: str = "coherent"           # "coherent" (Kraken) or "independent"
+    align_s: float = 0.5
+    max_lag_s: float = 0.002              # the delay searched, each way
+    max_offset_hz: float = 0.0            # the clock offset searched; 0 = 2 ppm of centre, ≥ 100 Hz
+    pair_delay_s: float = 0.0             # scripted independent pair: b's delay …
+    pair_offset_hz: float = 0.0           # … and its clock offset
     meta: dict = field(default_factory=dict)
 
     @classmethod
@@ -170,9 +178,17 @@ class Dwell:
         self.started = time.time()
         self.xc = None
         self.rows_xcorr: list = []
+        self.ind = None
         if spec.pair:
             from atk_diffusion.detect.xcorr import CrossAccumulator
             self.xc = CrossAccumulator(self.fs_c, self.nfft)
+            if spec.pair_mode == "independent":
+                from atk_diffusion.detect.xcorr import IndependentPair, SegmentCoherence
+                self.xc = SegmentCoherence(self.fs_c, self.nfft)
+                off = float(spec.max_offset_hz) or max(100.0, 2e-6 * abs(float(spec.center_hz)))
+                self.ind = IndependentPair(self.fs_c, float(spec.align_s),
+                                           max(1, int(round(float(spec.max_lag_s) * self.fs_c))),
+                                           min(off, 0.45 * self.fs_c), float(spec.pfa))
         if spec.record:
             self._open_recording(rf)
         log.info("dwell: %.6f MHz, %.1f kHz, channel rate %.0f S/s, segment %d",
@@ -233,10 +249,14 @@ class Dwell:
             yb = ys[1] if len(ys) > 1 else None
         else:
             y, yb = x, xb
-        if self.xc is not None and yb is not None:
+        if self.ind is not None:                          # two separate receivers
+            if yb is not None and (y.size or yb.size):
+                for xa, xb_al in self.ind.push(y, yb):
+                    self.xc.push(xa, xb_al, carry=False)
+        elif self.xc is not None and yb is not None:
             self._pair_b = np.concatenate([getattr(self, "_pair_b", np.zeros(0, np.complex64)),
                                            yb])
-        if y.size and self.xc is not None:
+        if y.size and self.xc is not None and self.ind is None:
             pb = getattr(self, "_pair_b", np.zeros(0, np.complex64))
             m = min(y.size, pb.size)
             self.xc.push(y[:m], pb[:m])
@@ -290,6 +310,12 @@ class Dwell:
                             f"(coherence significance {sg.max():.1f} over {self.xc.k} frames); "
                             "noise both antennas hear does not average away — that is the limit")}
             words += " " + xc["words"]
+        if self.ind is not None:
+            xc = dict(xc, independent={"words": self.ind.words(),
+                                       "significance": self.ind.significance,
+                                       "segments": self.ind.segments, "aligned": self.ind.S,
+                                       "history": self.ind.history[-50:]})
+            words += " " + self.ind.words() + "."
         if self.rec_note:
             words += " " + self.rec_note
         return {"t_s": self.t_in, "integrated_s": st.seconds, "segments": st.segments,
@@ -351,6 +377,7 @@ def scripted_blocks(spec: DwellSpec, block_s: float = 0.25):
     h = rrc_taps(0.35, sps)
     t0 = 0
     tail = np.zeros(h.size - 1, complex)
+    hist_b = None                                         # the independent pair's delay line
     while True:
         nsym = n // sps + 1
         if spec.kind == "qpsk":
@@ -367,6 +394,16 @@ def scripted_blocks(spec: DwellSpec, block_s: float = 0.25):
         sig = amp * s * np.exp(2j * np.pi * spec.carrier_hz * tt)
         z = (rng.standard_normal(n) + 1j * rng.standard_normal(n)) / math.sqrt(2)
         t0 += n
+        if spec.pair and spec.pair_mode == "independent":     # two separate receivers
+            dly = int(round(float(spec.pair_delay_s) * fs))
+            full = np.concatenate([hist_b if hist_b is not None else np.zeros(dly, complex), sig])
+            sig_b = full[: n] if dly else sig
+            hist_b = full[n:] if dly else None
+            rot = np.exp(2j * np.pi * float(spec.pair_offset_hz) * tt)
+            za = (rng.standard_normal(n) + 1j * rng.standard_normal(n)) / math.sqrt(2)
+            zb = (rng.standard_normal(n) + 1j * rng.standard_normal(n)) / math.sqrt(2)
+            yield np.stack([sig + za, sig_b * rot + zb]).astype(np.complex64)
+            continue
         if spec.pair:                                     # two coherent receivers
             rho = float(spec.pair_common)
             zb = (rng.standard_normal(n) + 1j * rng.standard_normal(n)) / math.sqrt(2)

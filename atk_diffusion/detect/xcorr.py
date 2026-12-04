@@ -78,7 +78,13 @@ class CrossAccumulator:
         self._pa = np.zeros(0, np.complex64)
         self._pb = np.zeros(0, np.complex64)
 
-    def push(self, a, b) -> int:
+    def push(self, a, b, carry: bool = True) -> int:
+        """carry=False: a self-contained piece (an aligned segment of two
+        separate receivers) — no frame may straddle its ends, or the steps
+        where pieces join, the same in both, read as broadband coherence."""
+        if not carry:
+            self._pa = self._pa[:0]
+            self._pb = self._pb[:0]
         a = np.concatenate([self._pa, np.asarray(a, np.complex64)])
         b = np.concatenate([self._pb, np.asarray(b, np.complex64)])
         m = min(a.size, b.size) // self.nfft
@@ -89,8 +95,8 @@ class CrossAccumulator:
             self.sxx += np.sum(np.abs(A) ** 2, axis=0)
             self.syy += np.sum(np.abs(B) ** 2, axis=0)
             self.k += m
-        self._pa = a[m * self.nfft:]
-        self._pb = b[m * self.nfft:]
+        self._pa = a[m * self.nfft:] if carry else a[:0]
+        self._pb = b[m * self.nfft:] if carry else b[:0]
         return m
 
     def coherence(self) -> np.ndarray:
@@ -102,6 +108,53 @@ class CrossAccumulator:
         if self.k < 2:
             return np.zeros(self.nfft)
         return _sig.from_coherence(self.coherence(), self.k)
+
+    def freqs(self) -> np.ndarray:
+        return (np.arange(self.nfft) - self.nfft // 2) * self.fs / self.nfft
+
+
+class SegmentCoherence:
+    """Coherence for two SEPARATE receivers: coherent within each aligned
+    segment, incoherent across (their clocks are not one clock, so the cross
+    spectrum's phase is not the same from one segment to the next — summing
+    it would cancel). Per segment and bin, −(K−1)·ln(1 − γ²) is exactly
+    Exp(1) on noise (the MSC null, K frames); summed over S segments it is
+    Gamma(S). The same face as CrossAccumulator (k, significance, freqs,
+    push), so the Dwell draws either."""
+
+    def __init__(self, fs: float, nfft: int = 256):
+        self.fs = float(fs)
+        self.nfft = int(nfft)
+        self.win = np.hanning(self.nfft).astype(np.float32)
+        self.reset()
+
+    def reset(self) -> None:
+        self.sum = np.zeros(self.nfft)
+        self.S = 0
+        self.k = 0
+
+    def push(self, a, b, carry: bool = False) -> int:
+        """One aligned segment (carry is ignored: a segment never joins the next)."""
+        a = np.asarray(a, np.complex64)
+        b = np.asarray(b, np.complex64)
+        m = min(a.size, b.size) // self.nfft
+        if m < 2:
+            return 0
+        A = np.fft.fftshift(np.fft.fft(a[: m * self.nfft].reshape(m, -1) * self.win, axis=1), axes=1)
+        B = np.fft.fftshift(np.fft.fft(b[: m * self.nfft].reshape(m, -1) * self.win, axis=1), axes=1)
+        sxy = np.sum(A * np.conj(B), axis=0)
+        sxx = np.sum(np.abs(A) ** 2, axis=0)
+        syy = np.sum(np.abs(B) ** 2, axis=0)
+        g2 = np.clip(np.abs(sxy) ** 2 / np.maximum(sxx * syy, 1e-300), 0.0, 1.0 - 1e-12)
+        self.sum += -(m - 1) * np.log1p(-g2)
+        self.S += 1
+        self.k += m
+        return m
+
+    def significance(self) -> np.ndarray:
+        if not self.S:
+            return np.zeros(self.nfft)
+        return _sig.from_known_floor(self.sum / self.S, float(self.S))
 
     def freqs(self) -> np.ndarray:
         return (np.arange(self.nfft) - self.nfft // 2) * self.fs / self.nfft
@@ -160,6 +213,24 @@ def _delay_only(a, b, fs, dopplers, max_lag):
     return (np.abs(r[idx] / n) ** 2)[None, :].astype(np.float32), "numpy (delay only)"
 
 
+def _caf_numpy(a, b, fs, dopplers, max_lag):
+    """The delay × Doppler surface in numpy, RF Hive's convention (|r|²/n²,
+    positive lag = b lags a; Doppler = b's frequency relative to a's): one
+    FFT of a, then for every Doppler b de-rotated and correlated. For the
+    worker process, which cannot import ATK's RF Hive."""
+    n = min(a.size, b.size)
+    N = 1 << int(np.ceil(np.log2(n + max_lag + 1)))
+    A = np.conj(np.fft.fft(a[:n], N))
+    idx = np.r_[np.arange(N - max_lag, N), np.arange(0, max_lag + 1)]
+    t = np.arange(n) / float(fs)
+    out = np.empty((len(dopplers), idx.size), np.float32)
+    for k, d in enumerate(dopplers):
+        bd = b[:n] * np.exp(-2j * np.pi * float(d) * t)
+        r = np.fft.ifft(A * np.fft.fft(bd, N))
+        out[k] = (np.abs(r[idx] / n) ** 2).astype(np.float32)
+    return out, "numpy (delay × Doppler)"
+
+
 def align(a, b, fs: float, max_lag: int, dopplers=(0.0,), caf_fn=None) -> dict:
     """{lag, doppler_hz, statistic, significance, trials, engine, words}:
     the delay × Doppler search. The statistic n·|r|²/(Pa·Pb) is Exp(1) per
@@ -172,15 +243,23 @@ def align(a, b, fs: float, max_lag: int, dopplers=(0.0,), caf_fn=None) -> dict:
     note = ""
     if fn is None:
         if len(dop) > 1 or dop[0] != 0.0:
-            note = ("RF Hive's CAF is not importable here, so only the zero-Doppler "
-                    "delay search ran")
-        surf, eng = _delay_only(a, b, fs, [0.0], int(max_lag))
-        dop = [0.0]
+            surf, eng = _caf_numpy(a[:n], b[:n], fs, dop, int(max_lag))
+        else:
+            surf, eng = _delay_only(a, b, fs, [0.0], int(max_lag))
     else:
         surf, eng = fn(a[:n], b[:n], fs, dop, int(max_lag))
     pa = float(np.mean(np.abs(a[:n]) ** 2)) or 1.0
     pb = float(np.mean(np.abs(b[:n]) ** 2)) or 1.0
     stat = np.asarray(surf, float) * n / (pa * pb)
+    # n·|r|²/(Pa·Pb) is Exp(1) per cell only for independent samples; a
+    # channel cut and oversampled (fs/bw ≈ 2.5–3 in the Dwell) inflates it by
+    # about that factor — measured 2026-12-04: 9 of 11 noise-only segments
+    # "aligned". The surface's own median (Exp(1)'s is ln 2) sets the scale;
+    # never below 1, so white samples are unchanged.
+    scale = 1.0
+    if stat.size >= 64:
+        scale = max(1.0, float(np.median(stat)) / math.log(2.0))
+        stat = stat / scale
     k, j = np.unravel_index(int(np.argmax(stat)), stat.shape)
     trials = int(stat.size)
     s1 = float(_sig.from_exponential(stat[k, j]))
@@ -191,7 +270,7 @@ def align(a, b, fs: float, max_lag: int, dopplers=(0.0,), caf_fn=None) -> dict:
              + (f" — {note}" if note else ""))
     return {"lag": lag, "doppler_hz": dop[k], "statistic": float(stat[k, j]),
             "significance": sig, "trials": trials, "engine": eng, "words": words,
-            "note": note}
+            "note": note, "scale": scale}
 
 
 def integrate_segments(segments, fs: float, lag: int = 0, doppler_hz: float = 0.0) -> dict:
@@ -222,6 +301,155 @@ def integrate_segments(segments, fs: float, lag: int = 0, doppler_hz: float = 0.
     return {"segments": S, "mean_statistic": tot / S, "significance": sig,
             "words": f"{S} segment(s): coherent within, incoherent across — "
                      f"significance {sig:.1f}"}
+
+
+class IndependentPair:
+    """Two SEPARATE receivers on one frequency (two SDRs, no shared clock):
+    every `seg_s` of both channels is aligned by the delay × Doppler search
+    (the clock offset between the two LOs is the Doppler), then integrated
+    coherently within the segment and incoherently across segments —
+    Gamma(S) on noise. After the first segment that clears the line, the
+    search narrows to the previous delay and offset (the clocks drift
+    slowly); three misses in a row widen it again.
+
+        ip = IndependentPair(fs_c, seg_s=0.5, max_lag=64, max_offset_hz=900)
+        for a_seg, b_seg in ip.push(a, b): ...   # aligned pairs, per segment
+        ip.words(), ip.history, ip.significance
+    """
+
+    def __init__(self, fs: float, seg_s: float = 0.5, max_lag: int = 64,
+                 max_offset_hz: float = 500.0, pfa: float = 1e-3, caf_fn=None):
+        self.fs = float(fs)
+        self.n = max(256, int(round(seg_s * self.fs)))
+        self.max_lag = int(max_lag)
+        self.step = self.fs / (2.0 * self.n)          # half a bin of the segment
+        m = max(1, int(np.ceil(float(max_offset_hz) / self.step)))
+        self.full = np.arange(-m, m + 1) * self.step
+        self.pfa = float(pfa)
+        self.caf_fn = caf_fn
+        self._a = np.zeros(0, np.complex64)
+        self._b = np.zeros(0, np.complex64)
+        self.track = None                              # (lag, doppler_hz)
+        self._acq = None                               # (surface sum, pieces, segments)
+        self.acq_max = 16
+        self.misses = 0
+        self.history: list = []                        # per segment
+        self.tot = 0.0
+        self.S = 0
+        self.segments = 0
+
+    @property
+    def significance(self) -> float:
+        return float(_sig.from_known_floor(self.tot / self.S, self.S)) if self.S else 0.0
+
+    def _grid(self) -> np.ndarray:
+        if self.track is None:
+            return self.full
+        return self.track[1] + np.arange(-4, 5) * self.step
+
+    def _acquire(self, sa, sb, parts: int = 8):
+        """Cheap acquisition: the delay × offset search on `parts` short
+        pieces (an offset grid `parts` times coarser, each piece ~1/parts² of
+        the full search's work), their median-normalised surfaces added
+        incoherently — Gamma(parts) per cell on noise — and kept adding up
+        from one segment to the next until something clears the line (the
+        delay and the clock offset drift slowly; at most `acq_max` segments).
+        Returns (lag, offset, significance, cells) of the best cell."""
+        m = sa.size // parts
+        step = self.fs / (2.0 * m)
+        lim = float(self.full[-1])
+        grid = np.arange(-np.ceil(lim / step), np.ceil(lim / step) + 1) * step
+        fn = self.caf_fn or _hive_caf()
+        tot = None
+        for i in range(parts):
+            a, b = sa[i * m:(i + 1) * m], sb[i * m:(i + 1) * m]
+            if fn is None:
+                surf, _eng = _caf_numpy(a, b, self.fs, grid, self.max_lag)
+            else:
+                surf, _eng = fn(a, b, self.fs, list(grid), self.max_lag)
+            st = np.asarray(surf, float)
+            st = st / max(float(np.median(st)), 1e-30) * math.log(2.0)
+            tot = st if tot is None else tot + st
+        if self._acq is not None and self._acq[0].shape == tot.shape and self._acq[2] < self.acq_max:
+            tot, K, segs = self._acq[0] + tot, self._acq[1] + parts, self._acq[2] + 1
+        else:
+            K, segs = parts, 1
+        self._acq = (tot, K, segs)
+        k, j = np.unravel_index(int(np.argmax(tot)), tot.shape)
+        cells = int(tot.size)
+        sig = float(_sig.family(float(_sig.from_known_floor(tot[k, j] / K, K)), cells))
+        return int(j) - self.max_lag, float(grid[k]), sig, cells
+
+    def _shift(self, a, b, lag, dop):
+        if lag > 0:
+            a, b = a[: a.size - lag], b[lag:]
+        elif lag < 0:
+            a, b = a[-lag:], b[: b.size + lag]
+        n = min(a.size, b.size)
+        b = b[:n] * np.exp(-2j * np.pi * dop * np.arange(n) / self.fs)
+        return a[:n].astype(np.complex64), b.astype(np.complex64)
+
+    def push(self, a, b) -> list:
+        self._a = np.concatenate([self._a, np.asarray(a, np.complex64)])
+        self._b = np.concatenate([self._b, np.asarray(b, np.complex64)])
+        out = []
+        while self._a.size >= self.n and self._b.size >= self.n:
+            sa, sb = self._a[: self.n], self._b[: self.n]
+            self._a, self._b = self._a[self.n:], self._b[self.n:]
+            thr = _sig.family_threshold(self.pfa, 1)
+            self.segments += 1
+            tracked = self.track is not None
+            acq_cells = 0
+            if not tracked:                           # acquire cheaply, then confirm
+                lag0, dop0, asig, acq_cells = self._acquire(sa, sb)
+                if asig < thr:
+                    self.history.append({"segment": self.segments, "lag": lag0, "doppler_hz": dop0,
+                                         "significance": asig, "tracked": False,
+                                         "cells": acq_cells, "engine": "acquisition"})
+                    self.misses += 1
+                    continue
+                self.track = (lag0, dop0)
+                self._acq = None
+            grid = self._grid() if tracked else (self.track[1] + np.arange(-8, 9) * self.step)
+            res = align(sa, sb, self.fs, self.max_lag, grid, self.caf_fn)
+            ok = res["significance"] >= thr
+            rec = {"segment": self.segments, "lag": res["lag"], "doppler_hz": res["doppler_hz"],
+                   "significance": res["significance"], "tracked": tracked,
+                   "cells": res["trials"] + acq_cells, "engine": res["engine"]}
+            self.history.append(rec)
+            if ok:
+                self.track = (res["lag"], res["doppler_hz"])
+                self.misses = 0
+                xa, xb = self._shift(sa, sb, res["lag"], res["doppler_hz"])
+                nn = xa.size
+                pa = float(np.mean(np.abs(xa) ** 2)) or 1.0
+                pb = float(np.mean(np.abs(xb) ** 2)) or 1.0
+                self.tot += float(np.abs(np.sum(np.conj(xa) * xb)) ** 2
+                                  / (nn * pa * pb)) / float(res.get("scale", 1.0))
+                self.S += 1
+                out.append((xa, xb))
+            else:
+                self.misses += 1
+                if not tracked or self.misses >= 3:
+                    self.track = None
+        return out
+
+    def words(self) -> str:
+        if not self.segments:
+            return "independent pair: waiting for the first segment"
+        if not self.S:
+            last = self.history[-1]
+            return (f"independent pair: {self.segments} segment(s) searched "
+                    f"({last['cells']:,} delay × offset cells), nothing both receivers hear "
+                    f"cleared the line yet (best {last['significance']:.1f})")
+        good = [h for h in self.history if h["significance"] >= _sig.family_threshold(self.pfa, 1)]
+        lag_us = good[-1]["lag"] / self.fs * 1e6
+        drift = (good[-1]["doppler_hz"] - good[0]["doppler_hz"]) if len(good) > 1 else 0.0
+        return (f"independent pair: aligned in {len(good)} of {self.segments} segments — "
+                f"b lags a by {lag_us:,.1f} µs, clock offset {good[-1]['doppler_hz']:+,.1f} Hz"
+                + (f" (drifted {drift:+,.1f} Hz)" if len(good) > 1 else "")
+                + f"; coherent within {self.n / self.fs:g} s, incoherent across: "
+                  f"significance {self.significance:.1f}")
 
 
 # ---------------------------------------------------------------------------
