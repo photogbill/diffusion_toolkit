@@ -112,18 +112,48 @@ class _Circle:
         return np.exp(1j * k * self.r * np.cos(th[None, :] - phi[:, None]))
 
 
+class _Line:
+    """An ideal uniform line (the fallback for a ULA): element n at n·d along
+    the array's left–right axis, bearings from its forward axis."""
+
+    def __init__(self, n: int, spacing_m: float):
+        self.n, self.d = int(n), float(spacing_m)
+
+    def response(self, theta_deg, f_hz: float) -> np.ndarray:
+        th = np.radians(np.atleast_1d(np.asarray(theta_deg, float)))
+        k = 2 * np.pi * f_hz / 299_792_458.0
+        x = (np.arange(self.n) - (self.n - 1) / 2) * self.d
+        return np.exp(1j * k * x[:, None] * np.sin(th)[None, :])
+
+
+def element_order(geometry: dict) -> list:
+    """channel_of_element: element e is fed by receiver channel cmap[e] (ATK's
+    DF settings, numbering already folded in). Identity when not given."""
+    n = int(geometry.get("n", 5))
+    cmap = geometry.get("channel_of_element") or list(range(n))
+    return [int(c) for c in cmap][:n]
+
+
 def make_array(geometry: dict) -> tuple:
-    """(manifold, geometry, engine words). geometry: {"preset": "kraken5_uca"}
-    or {"kind": "uca", "n": 5, "radius_m": 0.18}."""
+    """(manifold, geometry, engine words). geometry: {"kind": "uca"|"ula",
+    "n": 5, "radius_m": 0.18, "spacing_m": 0.30, "channel_of_element": […]}
+    — ATK's settings["df"] (hops_host.array_spec)."""
     doa, man, why = atkdf_modules()
     n = int(geometry.get("n", 5))
+    kind = str(geometry.get("kind", "uca")).lower()
     r = float(geometry.get("radius_m", 0.18))
+    d = float(geometry.get("spacing_m", 0.30))
+    cmap = tuple(element_order(geometry))
     if man is not None:
         try:
-            g = man.uca(n, r)
-            return man.IdealManifold(g), g, f"atkdf (ideal {n}-element circle, r = {r:g} m)"
+            g = (man.ula(n, d, channel_of_element=cmap) if kind == "ula"
+                 else man.uca(n, r, channel_of_element=cmap))
+            what = f"line, d = {d:g} m" if kind == "ula" else f"circle, r = {r:g} m"
+            return man.IdealManifold(g), g, f"atkdf (ideal {n}-element {what})"
         except Exception:                               # noqa: BLE001
-            log.warning("atkdf manifold failed — the built-in circle runs", exc_info=True)
+            log.warning("atkdf manifold failed — the built-in array runs", exc_info=True)
+    if kind == "ula":
+        return _Line(n, d), None, f"built-in ideal line ({n} elements, d = {d:g} m) — {why}"
     return _Circle(n, r), None, f"built-in ideal circle ({n} elements, r = {r:g} m) — {why}"
 
 

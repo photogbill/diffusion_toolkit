@@ -593,7 +593,7 @@ def _read_array(spec: HopSpec, should_stop, stdin) -> tuple:
         if X.shape[0] != nel:
             raise ValueError(f"the recording has {X.shape[0]} channel(s); the DF Hopper needs {nel} "
                              "coherent ones")
-        return X, fs, float(sigmf.center_of(meta)), None
+        return X[_hd.element_order(spec.array)], fs, float(sigmf.center_of(meta)), None
     src = stdin or sys.stdin.buffer                         # the Kraken: cf32 × nel interleaved
     want = int(fs * float(spec.max_seconds)) * 8 * nel
     parts, got = [], 0
@@ -608,7 +608,8 @@ def _read_array(spec: HopSpec, should_stop, stdin) -> tuple:
     raw = b"".join(parts)
     raw = raw[: len(raw) - len(raw) % (8 * nel)]
     X = np.frombuffer(raw, np.complex64).reshape(-1, nel).T.copy()
-    return X, fs, center, None
+    # receiver channels → element order (the cabling map), before any estimator
+    return X[_hd.element_order(spec.array)], fs, center, None
 
 
 def run_df(spec: HopSpec, out: Path, stage, should_stop=None, stdin=None) -> dict:

@@ -63,3 +63,20 @@ def test_occupied_bandwidth_interpolates():
     e[8:12] = 1.0
     bw, c = D.occupied_bw(e, 1_000.0)
     assert 3_400 < bw < 4_000 and abs(c - 10.0) < 0.01
+
+
+def test_kraken_channels_reach_the_estimator_in_element_order(tmp_path):
+    """cf32 × 5 on stdin in RECEIVER-channel order, a cabling map that is not
+    the identity: the bearing must still be the true one."""
+    import io
+    cmap = [2, 0, 1, 4, 3]                                  # element e is fed by channel cmap[e]
+    arr = {"kind": "uca", "n": 5, "radius_m": 0.18, "channel_of_element": cmap}
+    man, _geo, _w = D.make_array({"n": 5, "radius_m": 0.18})
+    Xel, _ = D.scripted_array(FS, 2.0, FC, 135.0, 6.0, order="random", manifold=man, seed=5)
+    chans = np.empty_like(Xel)
+    for e, c in enumerate(cmap):
+        chans[c] = Xel[e]
+    raw = np.ascontiguousarray(chans.T).astype(np.complex64).tobytes()
+    res = J.run(J.HopSpec(source="stdin", out_dir=str(tmp_path), input_fs=FS, center_hz=FC,
+                          max_seconds=2.0, df=True, array=arr), stdin=io.BytesIO(raw))
+    assert res["emitters"] and abs(_err(res["emitters"][0]["theta_deg"], 135.0)) < 2.0
