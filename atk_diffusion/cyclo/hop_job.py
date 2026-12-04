@@ -1,0 +1,495 @@
+# Copyright (c) 2026 William R. Duncan. All rights reserved. See LICENSE.
+"""The hop page's worker (multi-waterfall plan, MH step 4: *"Show it"*).
+
+    atkdiff hops run --spec <job>/spec.json
+
+One record — a recording (SigMF, or raw IQ with its rate and format), a
+capture of N seconds from a live receiver (IQ on stdin, in the radio's own
+format), or the scripted test hopper (a seeded BPSK hopper with a stated
+hopset, hop rate and in-band SNR: the acceptance, and a way to see the page
+with no radio) — through `hops.hop_survey`'s three steps: learn the symbol
+rate slowly across every channel, follow the hops fast with it, dehop. Then
+any further hopper whose rate also clears the line (`hops.emitter_rates`),
+each in its own colour.
+
+Writes to the job folder (atomically, the page only draws):
+  hops_state.json   the stage and the words while it runs
+  hops_result.json  rate(s), hops [{t0, t1, centre_hz, channel, emitter,
+                    significance}], hop rate, dwell, hopset, dehop
+                    significance against the best single hop, accuracy
+                    against the truth (scripted), the limits in words
+  hops_rows.npz     energy [T, F] dB over each bin's median (the span's
+                    waterfall the hops are drawn on), t, f (Hz, absolute);
+                    dehop_cyc_<e> [R, cols] — each emitter's dehopped record
+                    as its own calming cyclic waterfall (non-conjugate
+                    significance, cumulative), dehop_alpha
+  dehopped_<e>.c64  each emitter's dehopped record (complex64 at fs_dehop)
+
+The limits, said in the result: the hopset must lie inside the span; a hop
+must hold enough symbols for the short-window probe; symbol timing is not
+continuous across hops, so combining across hops is incoherent.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import math
+import os
+import sys
+import time
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+
+import numpy as np
+
+from atk_diffusion.cyclo import accumulate as _acc
+from atk_diffusion.cyclo import hops as _hops
+from atk_diffusion.detect import significance as _sig
+
+log = logging.getLogger(__name__)
+
+SOURCES = ("scripted", "file", "stdin")
+_TRUTHS: dict = {}          # id(spec) → {scripted rate: truth} (the scripted source)
+
+
+@dataclass
+class HopSpec:
+    source: str = "scripted"
+    path: str = ""                       # file: .sigmf-data/.sigmf-meta, or raw IQ
+    fmt: str = "cf32"                    # raw file / stdin format (cu8 ci8 ci16 cf32)
+    input_fs: float = 400_000.0
+    center_hz: float = 0.0
+    channel_hz: float = 25_000.0         # the hopper's channel plan
+    signal_bw_hz: float = 0.0            # 0: half the channel spacing
+    window_s: float = 0.01
+    max_seconds: float = 30.0            # file / stdin: at most this much
+    segment: int = 1024
+    pfa: float = 1e-3
+    max_emitters: int = 3
+    out_dir: str = ""
+    profile: str = ""
+    # scripted hopper
+    seconds: float = 8.0
+    snr_db: float = 3.0                  # IN-BAND, per hop
+    hop_rate: float = 50.0
+    rate_hz: float = 5_000.0
+    hopset_n: int = 12
+    seed: int = 1
+    second_rate_hz: float = 0.0          # >0: a second scripted hopper at this rate
+    second_hop_rate: float = 37.0
+    notes: list = field(default_factory=list)
+
+    @classmethod
+    def load(cls, path) -> "HopSpec":
+        d = json.loads(Path(path).read_text(encoding="utf-8"))
+        keep = {k: v for k, v in d.items() if k in cls.__dataclass_fields__}
+        return cls(**keep)
+
+    def save(self, path) -> Path:
+        p = Path(path)
+        p.write_text(json.dumps(asdict(self), indent=2), encoding="utf-8")
+        return p
+
+
+def _atomic_json(path: Path, obj) -> None:
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(obj, indent=1, default=float), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+# ---------------------------------------------------------------------------
+# Sources
+# ---------------------------------------------------------------------------
+def scripted_hopper(spec: HopSpec):
+    """(x, truth [(t0, t1, centre_hz)]) — BPSK (RRC 0.35) at `rate_hz`, a new
+    channel of a `hopset_n`-channel hopset every 1/hop_rate s, at `snr_db`
+    in-band over unit complex noise."""
+    from atk_diffusion.synth.native import rrc_taps
+    fs = float(spec.input_fs)
+    rng = np.random.default_rng(int(spec.seed))
+    n = int(fs * float(spec.seconds))
+    half = int(spec.hopset_n) // 2
+    ks = [k for k in range(-half, half + 1) if k != 0][: int(spec.hopset_n)]
+    hopset = [k * float(spec.channel_hz) for k in ks]
+    lim = 0.45 * fs - 0.5 * float(spec.channel_hz)
+    hopset = [f for f in hopset if abs(f) <= lim] or [0.0]
+    x = np.zeros(n, complex)
+
+    def add(rate: float, hop_rate: float, truth: list) -> None:
+        sps = max(2, int(round(fs / rate)))
+        h = rrc_taps(0.35, sps)
+        h = h / math.sqrt(float(np.sum(h ** 2)) / sps)  # unit-power output for ±1 symbols
+        dwell = int(fs / hop_rate)
+        amp = math.sqrt(10 ** (float(spec.snr_db) / 10) * 1.35 * rate / fs)
+        for s0 in range(0, n - dwell + 1, dwell):
+            fc = float(rng.choice(hopset))
+            nsym = dwell // sps + 2 * len(h) // sps + 4
+            up = np.zeros(nsym * sps, complex)
+            up[::sps] = rng.choice([-1.0, 1.0], nsym)
+            seg = np.convolve(up, h)[len(h):len(h) + dwell]
+            x[s0:s0 + dwell] += amp * seg * np.exp(2j * np.pi * fc * (s0 + np.arange(dwell)) / fs)
+            truth.append((s0 / fs, (s0 + dwell) / fs, fc))
+
+    truth: list = []
+    add(float(spec.rate_hz), float(spec.hop_rate), truth)
+    spec.notes = [n_ for n_ in spec.notes if not str(n_).startswith("truth2:")]
+    if float(spec.second_rate_hz) > 0:
+        t2: list = []
+        add(float(spec.second_rate_hz), float(spec.second_hop_rate), t2)
+        _TRUTHS[id(spec)] = {float(spec.rate_hz): truth, float(spec.second_rate_hz): t2}
+    else:
+        _TRUTHS[id(spec)] = {float(spec.rate_hz): truth}
+    x += (rng.standard_normal(n) + 1j * rng.standard_normal(n)) / math.sqrt(2)
+    return x.astype(np.complex64), truth
+
+
+def _decode(raw: bytes, fmt: str) -> np.ndarray:
+    from atk_diffusion.cyclo.dwell import decode
+    return decode(raw, fmt)
+
+
+def load_file(spec: HopSpec):
+    """(x, fs, center_hz) — a SigMF pair (its own rate and centre) or raw
+    IQ in spec.fmt at spec.input_fs, at most max_seconds."""
+    p = Path(spec.path)
+    if not p.exists() and not p.with_suffix(".sigmf-data").exists():
+        raise FileNotFoundError(f"no recording at {p}")
+    if p.suffix in (".sigmf-data", ".sigmf-meta") or p.with_suffix(".sigmf-meta").exists():
+        from atk_diffusion import sigmf
+        meta = sigmf.read_meta(p)
+        fs = float(sigmf.sample_rate_of(meta))
+        n = int(min(sigmf.num_samples(p, meta), fs * float(spec.max_seconds)))
+        x = np.asarray(sigmf.load(p, 0, n), np.complex64)
+        if x.ndim > 1:
+            x = x[0]
+        return x, fs, float(sigmf.center_of(meta))
+    from atk_diffusion.cyclo.dwell import FORMATS
+    fs = float(spec.input_fs)
+    bps = FORMATS[spec.fmt][1]
+    nbytes = int(fs * float(spec.max_seconds)) * bps
+    with open(p, "rb") as fh:
+        raw = fh.read(nbytes)
+    return _decode(raw, spec.fmt), fs, float(spec.center_hz)
+
+
+def read_stdin(spec: HopSpec, should_stop=None, stdin=None, progress=None) -> np.ndarray:
+    """max_seconds of IQ from stdin in spec.fmt (or until it ends / Stop)."""
+    from atk_diffusion.cyclo.dwell import FORMATS
+    src = stdin or sys.stdin.buffer
+    fs = float(spec.input_fs)
+    bps = FORMATS[spec.fmt][1]
+    want = int(fs * float(spec.max_seconds)) * bps
+    parts, got = [], 0
+    chunk = max(bps, int(fs * 0.1) * bps)
+    while got < want:
+        if should_stop and should_stop():
+            break
+        b = src.read(min(chunk, want - got))
+        if not b:
+            break
+        parts.append(b)
+        got += len(b)
+        if progress:
+            progress(got / want)
+    raw = b"".join(parts)
+    return _decode(raw[: len(raw) - len(raw) % bps], spec.fmt)
+
+
+# ---------------------------------------------------------------------------
+# The pictures
+# ---------------------------------------------------------------------------
+def energy_rows(x: np.ndarray, fs: float, center_hz: float, nfft: int = 1024,
+                row_s: float = 0.01, max_rows: int = 2000) -> dict:
+    """The span's waterfall the hops are drawn on: [T, F] dB over each bin's
+    median, fftshifted; t (s), f (Hz, absolute)."""
+    step = max(nfft, int(round(row_s * fs)))
+    T = max(1, min(max_rows, (x.size - nfft) // step + 1)) if x.size >= nfft else 0
+    if T == 0:
+        return {"energy": np.zeros((0, nfft), np.float32), "t": np.zeros(0), "f": np.zeros(nfft)}
+    step = max(nfft, (x.size - nfft) // max(1, T - 1)) if T > 1 else step
+    win = np.hanning(nfft).astype(np.float32)
+    rows = np.empty((T, nfft), np.float32)
+    for i in range(T):
+        seg = x[i * step:i * step + nfft]
+        if seg.size < nfft:
+            rows = rows[:i]
+            break
+        rows[i] = np.abs(np.fft.fftshift(np.fft.fft(seg * win))) ** 2
+    med = np.median(rows, axis=0, keepdims=True)
+    db = 10 * np.log10(np.maximum(rows / np.maximum(med, 1e-30), 1e-6))
+    t = (np.arange(db.shape[0]) * step + nfft / 2) / fs
+    f = center_hz + np.fft.fftshift(np.fft.fftfreq(nfft, 1.0 / fs))
+    return {"energy": db.astype(np.float32), "t": t, "f": f}
+
+
+def dehop_rows(rec: np.ndarray, fs: float, segment: int = 1024, row_s: float = 0.25):
+    """The dehopped record's own calming cyclic waterfall: non-conjugate
+    significance rows, cumulative, one per row_s of record."""
+    if rec.size < 4 * segment:
+        return np.zeros((0, 1), np.float32), np.zeros(1)
+    g = _acc.AccumulatorGeometry(segment=int(segment), conj=False,
+                                 span=min(64, int(segment) // 8))
+    acc = _acc.CyclicAccumulator(fs, g, "cumulative")
+    step = max(segment, int(row_s * fs))
+    rows = []
+    for i in range(0, rec.size, step):
+        acc.push(rec[i:i + step])
+        rows.append(acc.display_row()[0][0].astype(np.float32))
+    alpha = _acc.display_axes(fs, g.segment, g)["nc"]
+    return np.stack(rows), np.asarray(alpha, float)
+
+
+def _split_by_line(lines_run: np.ndarray, a0: int, smooth: int = 5, min_len: int = 2) -> list:
+    """One channel's run of busy windows [E, n] → [(a, b, emitter)]: each
+    window labelled by the emitter whose line, summed over `smooth` windows
+    round it, is strongest; runs of a label shorter than `min_len` join
+    their neighbour. One hopper's hop ending where another's begins in the
+    same channel becomes two hops."""
+    E, n = lines_run.shape
+    if n <= min_len:
+        return [(a0, a0 + n - 1, int(np.argmax(lines_run.sum(axis=1))))]
+    k = np.ones(min(smooth, n))
+    sm = np.stack([np.convolve(lines_run[e], k, mode="same") for e in range(E)])
+    lab = np.argmax(sm, axis=0)
+    segs, start = [], 0
+    for i in range(1, n + 1):
+        if i == n or lab[i] != lab[start]:
+            segs.append([start, i - 1, int(lab[start])])
+            start = i
+    merged = []
+    for sg in segs:
+        if merged and (sg[1] - sg[0] + 1 < min_len or sg[2] == merged[-1][2]):
+            merged[-1][1] = sg[1]
+        else:
+            merged.append(sg)
+    if len(merged) > 1 and merged[0][1] - merged[0][0] + 1 < min_len:
+        merged[1][0] = merged[0][0]
+        merged.pop(0)
+    out = []
+    for a, b, _e in merged:
+        e = int(np.argmax(lines_run[:, a:b + 1].sum(axis=1)))
+        out.append((a0 + a, a0 + b, e))
+    return out
+
+
+def run_line(y: np.ndarray, fs: float, rate: float, lags=(0, 1, 2, 3, 4)) -> float:
+    """The symbol-rate line over a whole hop, coherently (the clock runs
+    unbroken within a hop), summed over the lag products y[n]·y*[n−d] the
+    cyclic accumulator uses (|y|² alone is weak for a band-limited signal —
+    measured: 63 % of single hops told apart, against far more with the
+    lags): Σ_d |Σ e_d·exp(−j2π·rate·n/fs)|² / Σ |e_d|², e_d the lag product
+    less its mean — each term about Exp(1) on noise."""
+    if y.size < 16:
+        return 0.0
+    y = y.astype(np.complex128)
+    tot = 0.0
+    for d in lags:
+        if d >= y.size // 2:
+            break
+        e = y[d:] * np.conj(y[: y.size - d])
+        e = e - e.mean()
+        den = float(np.sum(np.abs(e) ** 2))
+        if den <= 0:
+            continue
+        ph = np.exp(-2j * np.pi * float(rate) * (np.arange(e.size) + 0.5 * d) / fs)
+        tot += float(np.abs(np.dot(e, ph)) ** 2 / den)
+    return tot
+
+
+def follow_emitters(fws: list, fs_c: float, max_gap: int = 2, Y=None, rates=None) -> list:
+    """Several hoppers share the band (more than one rate cleared the line).
+    One channel per window — `hops.follow`'s rule for one hopper — would hand
+    a window to whichever hop is louder and lose the other, so here every
+    channel keeps its own runs of cells that clear the line for ANY emitter
+    (several channels per window allowed: two hoppers at once), and each run
+    goes to the emitter whose OWN symbol-rate line, summed over the run, is
+    the strongest (energy lights any hop, whoever's it is; one window's line
+    is too noisy to decide by — measured). One emitter: `hops_from` as
+    before. Returns [hops per emitter]."""
+    if not fws:
+        return []
+    if len(fws) == 1:
+        hl = _hops.hops_from(fws[0], fs_c, max_gap)
+        for h in hl:
+            h["emitter"] = 0
+            h.pop("first", None)
+            h.pop("last", None)
+        return [hl]
+    tabs = np.stack([fw["table"] for fw in fws])            # [E, W, C]
+    lines = np.stack([fw["line_sig"] for fw in fws])        # [E, W, C]
+    thr = float(fws[0]["threshold"])
+    comb = tabs.max(axis=0)
+    ok = comb > thr
+    W, C = ok.shape
+    w = fws[0]["window_samples"]
+    centres = fws[0]["centres_hz"]
+    out: list = [[] for _ in fws]
+    for c in range(C):
+        idx = np.flatnonzero(ok[:, c])
+        if idx.size == 0:
+            continue
+        runs, a, last = [], idx[0], idx[0]
+        for i in idx[1:]:
+            if i - last > max_gap + 1:
+                runs.append((a, last))
+                a = i
+            last = i
+        runs.append((a, last))
+        for a, b in runs:
+            for a2, b2, e in _split_by_line(lines[:, a:b + 1, c], a):
+                sl = slice(a2, b2 + 1)
+                if Y is not None and rates:
+                    seg = Y[c, a2 * w:(b2 + 1) * w]
+                    e = int(np.argmax([run_line(seg, fs_c, r) for r in rates]))
+                out[e].append({"channel": int(c), "t0": a2 * w / fs_c,
+                               "t1": (b2 + 1) * w / fs_c, "centre_hz": float(centres[c]),
+                               "significance": float(comb[sl, c].max()), "emitter": e})
+    for hl in out:
+        hl.sort(key=lambda h: h["t0"])
+    return out
+
+
+# ---------------------------------------------------------------------------
+# The run
+# ---------------------------------------------------------------------------
+LIMITS = ("The hopset must lie inside the span (a 2.4 MS/s receiver sees part of "
+          "most hopsets); a hop must hold enough symbols for the short-window probe "
+          "(fast hoppers with few symbols a hop are followed less well); symbol timing "
+          "restarts at every hop, so combining across hops is incoherent — the dehopped "
+          "record gains in significance, not in coherent SNR. Several hoppers sharing "
+          "the band: each hop goes to the hopper whose symbol-rate line is the stronger "
+          "over that hop — short hops near the floor carry few symbols, so some go to "
+          "the wrong one (measured: two hoppers at +6 dB in-band, 20 and 27 ms hops, "
+          "75 % and 69 % of hops followed, against 87 % for one hopper at +3 dB).")
+
+
+def run(spec: HopSpec, should_stop=None, stdin=None) -> dict:
+    out = Path(spec.out_dir) if spec.out_dir else Path.cwd()
+    out.mkdir(parents=True, exist_ok=True)
+    t_start = time.time()
+
+    def stage(name: str, words: str, frac: float = 0.0) -> None:
+        _atomic_json(out / "hops_state.json", {"stage": name, "words": words,
+                                               "progress": float(frac),
+                                               "elapsed_s": time.time() - t_start})
+        log.info("hops: %s — %s", name, words)
+
+    truth = None
+    if spec.source == "scripted":
+        stage("loading", "building the scripted test hopper")
+        x, truth = scripted_hopper(spec)
+        fs, center = float(spec.input_fs), float(spec.center_hz)
+    elif spec.source == "file":
+        stage("loading", f"reading {spec.path}")
+        x, fs, center = load_file(spec)
+    elif spec.source == "stdin":
+        stage("capturing", f"capturing {spec.max_seconds:g} s from the receiver")
+        x = read_stdin(spec, should_stop, stdin,
+                       lambda f: stage("capturing", f"captured {f * 100:.0f} %", f))
+        fs, center = float(spec.input_fs), float(spec.center_hz)
+    else:
+        raise ValueError(f"unknown hop source {spec.source!r}")
+    secs = x.size / fs if fs else 0.0
+    if x.size < fs * 0.5:
+        res = {"words": f"only {secs:.2f} s of signal — the hop survey needs at least 0.5 s",
+               "ok": False, "limits": LIMITS}
+        _atomic_json(out / "hops_result.json", res)
+        stage("done", res["words"], 1.0)
+        return res
+
+    stage("learning", f"learning the symbol rate across the channels ({secs:,.1f} s)", 0.2)
+    bw = float(spec.signal_bw_hz or 0.5 * spec.channel_hz)
+    Y, chz = _hops._channelise(x, fs, float(spec.channel_hz), 0.45, bw)
+    fs_c = chz.fs_out
+    lr = _hops.learn_rate(Y, fs_c, int(spec.segment), pfa=float(spec.pfa), alpha_max_hz=bw)
+    rates = _hops.emitter_rates(lr, int(spec.max_emitters))
+    rows = energy_rows(x, fs, center)
+    emitters, all_hops = [], []
+    fws = []
+    for e, (rate, _rsig) in enumerate(rates):
+        stage("following", f"following emitter {e + 1} at {rate:,.1f} Hz", 0.4 + 0.1 * e)
+        fws.append(_hops.follow(Y, fs_c, center + chz.centres, rate, float(spec.window_s),
+                                float(spec.pfa)))
+    per = follow_emitters(fws, fs_c, Y=Y, rates=[r for r, _ in rates])
+    for e, (rate, rsig) in enumerate(rates):
+        if should_stop and should_stop():
+            break
+        hl = per[e]
+        rec = _hops.dehop(Y, fs_c, hl)
+        dur = np.array([h["t1"] - h["t0"] for h in hl]) if hl else np.zeros(0)
+        starts = np.array(sorted(h["t0"] for h in hl))
+        dwell = float(np.median(dur)) if dur.size else 0.0
+        hop_rate = float(1.0 / np.median(np.diff(starts))) if starts.size > 2 else 0.0
+        seg = (int(min(spec.segment, 2 ** int(math.log2(max(64, int(dwell * fs_c))))))
+               if dwell else int(spec.segment))
+        d_sig = _hops._rate_sig(rec, fs_c, rate, seg)
+        single = 0.0
+        for h in sorted(hl, key=lambda d: -d["significance"])[:5]:
+            a, b = int(round(h["t0"] * fs_c)), int(round(h["t1"] * fs_c))
+            single = max(single, _hops._rate_sig(Y[h["channel"], a:b], fs_c, rate, seg))
+        colour = _hops.EMITTER_COLOURS[e % len(_hops.EMITTER_COLOURS)]
+        em = {"emitter": e, "rate_hz": rate, "rate_significance": rsig, "hops": len(hl),
+              "hop_rate_hz": hop_rate, "dwell_s": dwell,
+              "hopset_hz": sorted({round(h["centre_hz"], 1) for h in hl}),
+              "dehop_significance": d_sig, "best_single_hop_significance": single,
+              "dehop_seconds": rec.size / fs_c, "colour": colour,
+              "dehopped": f"dehopped_{e}.c64"}
+        em["words"] = (f"emitter {e + 1}: symbol rate {rate:,.1f} Hz (significance "
+                       f"{rsig:.1f}); {len(hl)} hops over {len(em['hopset_hz'])} "
+                       f"frequencies" + (f", about {hop_rate:,.1f} hops/s, dwell "
+                                         f"≈ {dwell * 1e3:,.1f} ms" if hop_rate else "")
+                       + (f"; dehopped {rec.size / fs_c:,.1f} s scores {d_sig:.1f} "
+                          f"against {single:.1f} for the best single hop" if rec.size else ""))
+        rec.astype(np.complex64).tofile(out / em["dehopped"])
+        stage("dehopping", f"emitter {e + 1}: the dehopped record's cyclic waterfall",
+              0.5 + 0.15 * e)
+        cyc, alpha = dehop_rows(rec, fs_c, int(spec.segment))
+        rows[f"dehop_cyc_{e}"] = cyc
+        rows["dehop_alpha"] = alpha
+        emitters.append(em)
+        all_hops += hl
+    all_hops.sort(key=lambda h: h["t0"])
+    acc = None
+    if truth is not None:
+        acc = _hops.hop_accuracy([h for h in all_hops if h["emitter"] == 0], truth)
+        truths = _TRUTHS.pop(id(spec), {})
+        for em in emitters:                     # each found emitter against its own script
+            if truths:
+                r = min(truths, key=lambda q: abs(q - em["rate_hz"]))
+                if abs(r - em["rate_hz"]) < 0.02 * r:
+                    em["accuracy"] = _hops.hop_accuracy(
+                        [h for h in all_hops if h["emitter"] == em["emitter"]], truths[r])
+                    if em["emitter"] == 0:
+                        acc = em["accuracy"]
+    if emitters:
+        words = "; ".join(em["words"] for em in emitters) + "."
+    else:
+        words = (f"no symbol rate common to the channels cleared the line "
+                 f"(best {lr.get('significance', 0.0):.1f} against {lr.get('threshold', 0.0):.1f}) "
+                 "— no hopper followed.")
+    scored = [em for em in emitters if em.get("accuracy")]
+    if scored:
+        words += " Against the scripted truth: " + "; ".join(
+            f"emitter {em['emitter'] + 1} {em['accuracy']['hit_rate'] * 100:.0f} % of hops "
+            f"followed, {em['accuracy']['seen_rate'] * 100:.0f} % seen, "
+            f"{em['accuracy']['false_rate'] * 100:.0f} % false" for em in scored) + "."
+    elif acc:
+        words += (f" Against the scripted truth: {acc['hit_rate'] * 100:.0f} % of hops "
+                  f"followed, {acc['seen_rate'] * 100:.0f} % seen, "
+                  f"{acc['false_rate'] * 100:.0f} % false.")
+    res = {"ok": True, "words": words, "limits": LIMITS, "source": spec.source,
+           "seconds": secs, "fs": fs, "center_hz": center, "channel_hz": spec.channel_hz,
+           "channels": int(Y.shape[0]), "fs_dehop": fs_c, "window_s": spec.window_s,
+           "rate_threshold": float(lr.get("threshold", 0.0)),
+           "rate_best_significance": float(lr.get("significance", 0.0)),
+           "emitters": emitters, "hops": all_hops, "accuracy": acc,
+           "truth": [list(t) for t in truth] if truth is not None and len(truth) <= 5000 else None,
+           "colour": _sig.METHOD_COLOURS["hops"], "elapsed_s": time.time() - t_start}
+    tmp = out / "hops_rows.tmp.npz"
+    with open(tmp, "wb") as fh:
+        np.savez(fh, **rows)
+    os.replace(tmp, out / "hops_rows.npz")
+    _atomic_json(out / "hops_result.json", res)
+    stage("done", words, 1.0)
+    return res

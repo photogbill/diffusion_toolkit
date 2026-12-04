@@ -313,3 +313,36 @@ def hop_accuracy(hops: list, truth: list) -> dict:
     return {"hit_rate": hit / max(1, len(truth)), "seen_rate": seen / max(1, len(truth)),
             "false_rate": false / max(1, len(hops)),
             "hits": hit, "seen": seen, "truth": len(truth), "followed": len(hops)}
+
+
+#: one colour per emitter, all in the hops family (method colour first), so a
+#: result still says how it was produced.
+EMITTER_COLOURS = (_sig.METHOD_COLOURS["hops"], "#3dffc8", "#d4ff3d", "#3dff7a")
+
+
+def emitter_rates(lr: dict, max_emitters: int = 3) -> list:
+    """[(rate_hz, significance)] — the learned rate first, then any other
+    rate whose cross-channel line clears the same false-alarm line and is
+    not a harmonic or sub-harmonic (×/÷ 2, 3, 4) of one already taken:
+    several hoppers with different symbol rates sharing the band. (Two
+    hoppers with the SAME rate read as one here; the hop table then shows
+    two hops at once in different channels.)"""
+    out = []
+    if not lr.get("rate_hz"):
+        return out
+    out.append((float(lr["rate_hz"]), float(lr["significance"])))
+    s, a, thr = lr.get("profile"), lr.get("alphas"), float(lr.get("threshold", math.inf))
+    if s is None or a is None or len(a) < 3:
+        return out
+    s = np.array(s, float)
+    da = float(a[1] - a[0])
+    while len(out) < max_emitters:
+        for r, _ in out:
+            for k in (1, 2, 3, 4):
+                for f in (r * k, r / k):
+                    s[np.abs(a - f) <= 3 * da] = 0.0
+        i = int(np.argmax(s))
+        if s[i] <= thr:
+            break
+        out.append((float(a[i]), float(s[i])))
+    return out

@@ -2440,6 +2440,20 @@ def cmd_dwell_pfb_referee(ctx) -> dict:
     return res
 
 
+def cmd_hops_run(ctx) -> dict:
+    """The hop page's worker (cyclo.hop_job): learn the rate, follow, dehop;
+    a recording, N seconds on stdin, or the scripted test hopper."""
+    from atk_diffusion.cyclo import hop_job as _hj
+    spec = _hj.HopSpec.load(ctx.a.spec)
+    if not spec.out_dir:
+        spec.out_dir = str(Path(ctx.a.spec).resolve().parent)
+    ctx.say(f"Hop survey ({spec.source}); results in {spec.out_dir}")
+    res = _hj.run(spec, ctx.should_stop)
+    ctx.say(res.get("words", ""))
+    res["files"] = [str(Path(spec.out_dir) / "hops_result.json")]
+    return res
+
+
 def cmd_hunt_simulate(ctx) -> dict:
     import numpy as np
     from atk_diffusion.experiments.hunter_eval import score
@@ -3584,6 +3598,13 @@ def build_parser() -> argparse.ArgumentParser:
     v.add_argument("--channel", type=float, default=12_500.0)
     v.add_argument("--out", default="", help="write the report here")
 
+    p = sub.add_parser("hops", parents=[common],
+                       help="follow a frequency hopper and dehop it (multi-waterfall MH)")
+    s = p.add_subparsers(dest="sub", metavar="ACTION", required=True)
+    v = s.add_parser("run", parents=[common],
+                     help="the hop page's worker: a recording, stdin, or the scripted hopper")
+    v.add_argument("--spec", required=True, help="the hop spec (JSON, written by ATK)")
+
     p = sub.add_parser("vitals", parents=[common], help="CSI vital signs (I1)")
     s = p.add_subparsers(dest="sub", metavar="ACTION", required=True)
     v = s.add_parser("replay", parents=[common], help="a saved ESP32 CSI log")
@@ -3735,6 +3756,7 @@ _COMMANDS = {
     ("hunt", "simulate"): cmd_hunt_simulate,
     ("dwell", "run"): cmd_dwell_run,
     ("dwell", "pfb-referee"): cmd_dwell_pfb_referee,
+    ("hops", "run"): cmd_hops_run,
     ("vitals", "replay"): cmd_vitals_replay,
     ("repair", "audio"): cmd_repair_audio,
     ("library", "list"): cmd_library_list,
