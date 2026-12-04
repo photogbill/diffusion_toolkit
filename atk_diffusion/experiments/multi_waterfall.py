@@ -265,12 +265,29 @@ def _mean(d: dict):
     return float(np.mean(v)) if v else None
 
 
+def _pair_means(da: dict, db: dict) -> tuple:
+    """Means over the classes where BOTH curves reached Pd 0.5 (a class one
+    method never reaches would otherwise bias the comparison)."""
+    common = [c for c in da if da.get(c) is not None and db.get(c) is not None]
+    if not common:
+        return None, None, []
+    return (float(np.mean([da[c] for c in common])),
+            float(np.mean([db[c] for c in common])), common)
+
+
 def verdict(r: dict) -> list:
     """The sentences, written either way."""
     out = []
     at = r["snr_at"]
+    if int(r.get("trials", 0)) < 10:
+        out.append(f"Only {r.get('trials')} trials a point: these curves are a smoke test, "
+                   "not a result — run the Normal preset before quoting a number.")
     for k in r["dwells"]:
-        e, a = _mean(at.get(f"energy_{k}x", {})), _mean(at.get(f"accumulated_{k}x", {}))
+        e, a, common = _pair_means(at.get(f"energy_{k}x", {}), at.get(f"accumulated_{k}x", {}))
+        never = [c for c, v in at.get(f"accumulated_{k}x", {}).items() if v is None]
+        if never:
+            out.append(f"At {k}× dwell the cyclic accumulator never reached Pd 0.5 for "
+                       f"{', '.join(never)} in the SNRs tried.")
         if e is None or a is None:
             out.append(f"At {k}× dwell one of energy / accumulated never reached Pd 0.5 in "
                        "the SNRs tried — widen the SNR range before reading anything into it.")
@@ -280,8 +297,9 @@ def verdict(r: dict) -> list:
                        f"energy with a known floor ({a:+.1f} against {e:+.1f} dB, mean over classes).")
         elif a > e + 0.5:
             out.append(f"At {k}× dwell energy with a known floor beats the cyclic accumulator by "
-                       f"{a - e:.1f} dB ({e:+.1f} against {a:+.1f} dB): the cyclic channel's worth "
-                       "here is identification and immunity to a wrong floor, not sensitivity.")
+                       f"{a - e:.1f} dB ({e:+.1f} against {a:+.1f} dB over {', '.join(common)}): "
+                       "the cyclic channel's worth here is identification and immunity to a "
+                       "wrong floor, not sensitivity.")
         else:
             out.append(f"At {k}× dwell energy and the cyclic accumulator are level ({e:+.1f} / "
                        f"{a:+.1f} dB).")
@@ -290,7 +308,8 @@ def verdict(r: dict) -> list:
                    "lowest SNR tried, so their numbers are upper bounds — extend --snrs lower.")
     d = r["dwells"]
     if len(d) > 1:
-        a0, a1 = _mean(at.get(f"accumulated_{d[0]}x", {})), _mean(at.get(f"accumulated_{d[-1]}x", {}))
+        a0, a1, _c = _pair_means(at.get(f"accumulated_{d[0]}x", {}),
+                                 at.get(f"accumulated_{d[-1]}x", {}))
         if a0 is not None and a1 is not None:
             th = 2.5 * math.log10(d[-1] / d[0])
             out.append(f"Time on channel: {d[0]}× → {d[-1]}× dwell moved the accumulator's Pd-0.5 "
