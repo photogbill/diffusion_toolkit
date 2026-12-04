@@ -78,6 +78,13 @@ class HopSpec:
     seed: int = 1
     second_rate_hz: float = 0.0          # >0: a second scripted hopper at this rate
     second_hop_rate: float = 37.0
+    order: str = "random"                # scripted hop order: "random", "cycle" (a 24-hop cycle), "step"
+    # FOLLOW (Bill, 2026-12-04): once the pattern is learned and regular, keep
+    # only the predicted channel for each hop — a recording 1/N the size (and at
+    # the channel's rate, not the span's) — stitched into one signal.
+    follow: bool = False
+    follow_s: float = 30.0               # how long to follow after learning
+    guard_s: float = 0.0                 # each predicted dwell widened by this each side (0: a tenth of a hop)
     notes: list = field(default_factory=list)
 
     @classmethod
@@ -122,8 +129,14 @@ def scripted_hopper(spec: HopSpec):
         h = h / math.sqrt(float(np.sum(h ** 2)) / sps)  # unit-power output for ±1 symbols
         dwell = int(fs / hop_rate)
         amp = math.sqrt(10 ** (float(spec.snr_db) / 10) * 1.35 * rate / fs)
-        for s0 in range(0, n - dwell + 1, dwell):
-            fc = float(rng.choice(hopset))
+        order_cycle = list(rng.permutation(len(hopset))) + list(rng.permutation(len(hopset)))
+        for k, s0 in enumerate(range(0, n - dwell + 1, dwell)):
+            if spec.order == "cycle":
+                fc = float(hopset[order_cycle[k % len(order_cycle)]])
+            elif spec.order == "step":
+                fc = float(hopset[(3 + 5 * k) % len(hopset)])
+            else:
+                fc = float(rng.choice(hopset))
             nsym = dwell // sps + 2 * len(h) // sps + 4
             up = np.zeros(nsym * sps, complex)
             up[::sps] = rng.choice([-1.0, 1.0], nsym)
@@ -351,6 +364,191 @@ def follow_emitters(fws: list, fs_c: float, max_gap: int = 2, Y=None, rates=None
 
 
 # ---------------------------------------------------------------------------
+# FOLLOW — keep only the predicted channel, stitched into one signal
+# ---------------------------------------------------------------------------
+def _channel_floors(Y: np.ndarray, w: int) -> np.ndarray:
+    """Each channel's own noise level: the median of its window powers (a
+    hopper is in any one channel a small part of the time)."""
+    C, N = Y.shape
+    W = max(1, N // max(1, w))
+    blk = Y[:, : W * w].reshape(C, W, -1)
+    return np.maximum(np.median(np.mean(blk.real ** 2 + blk.imag ** 2, axis=2), axis=1), 1e-30)
+
+
+def _follow_blocks(spec: HopSpec, fs: float, n_learn: int, extra, should_stop, stdin,
+                   block_s: float = 0.5):
+    """The record after the learning window, in blocks, for follow_s seconds."""
+    want = int(float(spec.follow_s) * fs)
+    blk = max(1, int(block_s * fs))
+    if spec.source == "scripted":
+        x = extra[:want]
+        for i in range(0, x.size, blk):
+            yield x[i:i + blk]
+        return
+    if spec.source == "file":
+        pth = Path(spec.path)
+        if pth.suffix in (".sigmf-data", ".sigmf-meta") or pth.with_suffix(".sigmf-meta").exists():
+            from atk_diffusion import sigmf
+            meta = sigmf.read_meta(pth)
+            total = sigmf.num_samples(pth, meta)
+            end = min(total, n_learn + want)
+            for i in range(n_learn, end, blk):
+                z = np.asarray(sigmf.load(pth, i, min(blk, end - i)), np.complex64)
+                yield z[0] if z.ndim > 1 else z
+            return
+        from atk_diffusion.cyclo.dwell import FORMATS
+        bps = FORMATS[spec.fmt][1]
+        with open(pth, "rb") as fh:
+            fh.seek(n_learn * bps)
+            got = 0
+            while got < want:
+                raw = fh.read(min(blk, want - got) * bps)
+                if not raw:
+                    break
+                z = _decode(raw, spec.fmt)
+                got += z.size
+                yield z
+        return
+    from atk_diffusion.cyclo.dwell import FORMATS          # stdin: the live receiver
+    src = stdin or sys.stdin.buffer
+    bps = FORMATS[spec.fmt][1]
+    got = 0
+    while got < want:
+        if should_stop and should_stop():
+            break
+        raw = src.read(min(blk, want - got) * bps)
+        if not raw:
+            break
+        raw = raw[: len(raw) - len(raw) % bps]
+        z = _decode(raw, spec.fmt)
+        got += z.size
+        yield z
+
+
+def follow(pat, Y: np.ndarray, chz, centres_abs: np.ndarray, fs_c: float, fs: float,
+           blocks, out: Path, bw_hz: float, guard_s: float = 0.0, max_miss: int = 8,
+           truth=None, progress=None, truth_offset_hz: float = 0.0) -> dict:
+    """Keep only the channel the pattern predicts for each hop slot — first
+    the slots already in the learning record (the ones the follower missed
+    are filled in too), then every slot of the stream that follows — each
+    checked against that channel's own noise level (an energy test with a
+    known null), all stitched in time order into ONE signal at the channel
+    rate: `followed.sigmf-data` (+ .sigmf-meta, one annotation per hop).
+    Eight unverified slots in a row is a lost lock: following stops there
+    and says so (the pattern changed, or the emitter stopped)."""
+    from atk_diffusion import sigmf
+    guard = float(guard_s) if guard_s else 0.1 * pat.period_s
+    w = max(16, int(round(pat.dwell_s * fs_c)))
+    floors = _channel_floors(Y, w)
+    path = out / "followed.sigmf-data"
+    fh = open(path, "wb")
+    anns, written = [], 0
+    stats = {"slots": 0, "verified": 0, "unpredicted": 0, "learning_slots": 0, "lost_at_s": None,
+             "truth_right": 0, "truth_tested": 0, "input_samples": 0}
+    misses = 0
+    thr = 3.0
+
+    def take(k: int, buf: np.ndarray, base: int) -> bool:
+        nonlocal written, misses
+        f = pat.predict(k)
+        stats["slots"] += 1
+        if f is None:
+            stats["unpredicted"] += 1
+            return True
+        t0, t1 = pat.slot_window(k, guard)
+        a = max(0, int(round(t0 * fs_c)) - base)
+        b = int(round(t1 * fs_c)) - base
+        if b <= a:
+            return True
+        c = int(np.argmin(np.abs(centres_abs - f)))
+        seg = buf[c, a:b]
+        r = float(np.mean(seg.real ** 2 + seg.imag ** 2)) / float(floors[c])
+        n_eff = max(1.0, seg.size * min(1.0, bw_hz / fs_c))
+        sig = float(_sig.from_known_floor(r, n_eff))
+        ok = sig >= thr
+        stats["verified"] += int(ok)
+        misses = 0 if ok else misses + 1
+        anns.append({"core:sample_start": written, "core:sample_count": int(seg.size),
+                     "core:freq_lower_edge": f - 0.5 * bw_hz, "core:freq_upper_edge": f + 0.5 * bw_hz,
+                     "core:label": f"hop {k}" + ("" if ok else " (not verified)"),
+                     "atk:significance": round(sig, 2), "atk:t0_s": round(t0, 6)})
+        fh.write(seg.astype(np.complex64).tobytes())
+        written += seg.size
+        if truth is not None:
+            mid = 0.5 * (t0 + t1)
+            tr = [tt for tt in truth if tt[0] <= mid < tt[1]]
+            if tr:
+                stats["truth_tested"] += 1
+                stats["truth_right"] += int(abs(tr[0][2] + truth_offset_hz - f) < 1.0)
+        return misses < max_miss
+
+    try:
+        # 1. the learning record: every slot in it (missed hops filled in)
+        N = Y.shape[1]
+        k = pat.slot_of(0.0)
+        while pat.slot_window(k)[0] < 0:
+            k += 1
+        lost = False
+        while pat.slot_window(k, guard)[1] * fs_c <= N:
+            stats["learning_slots"] += 1
+            if not take(k, Y, 0):
+                lost = True
+                break
+            k += 1
+        written_learning = written
+        # 2. the stream after it
+        a_next = max(0, int(round(pat.slot_window(k, guard)[0] * fs_c)))
+        buf, base = Y[:, a_next:].copy(), a_next
+        for x in ([] if lost else blocks):
+            stats["input_samples"] += int(np.asarray(x).size)
+            Yb = chz.push(np.asarray(x, np.complex64))
+            if Yb.shape[1]:
+                buf = np.concatenate([buf, Yb], axis=1)
+            while int(round(pat.slot_window(k, guard)[1] * fs_c)) - base <= buf.shape[1]:
+                if not take(k, buf, base):
+                    lost = True
+                    stats["lost_at_s"] = round(pat.slot_window(k)[0], 3)
+                    break
+                k += 1
+                a2 = int(round(pat.slot_window(k, guard)[0] * fs_c)) - base
+                if a2 > 0:
+                    buf, base = buf[:, a2:], base + a2
+            if lost:
+                break
+            if progress:
+                progress(stats)
+    finally:
+        fh.close()
+    meta = {"global": {"core:datatype": "cf32_le", "core:sample_rate": fs_c, "core:version": "1.0.0",
+                       "core:description": "a frequency hopper FOLLOWED: only the predicted channel of "
+                                           "each hop, stitched in time order (ATK multi-waterfall, "
+                                           "follow mode)",
+                       "atk:pattern": pat.words()},
+            "captures": [{"core:sample_start": 0}], "annotations": anns}
+    sigmf.write_meta(path, meta)
+    secs_in = stats["input_samples"] / fs
+    wide = stats["input_samples"] * 8
+    kept = (written - locals().get("written_learning", 0)) * 8      # the follow phase only
+    stats.update({"file": str(path), "written_samples": written, "seconds_followed": secs_in,
+                  "wideband_bytes": wide, "followed_bytes": kept,
+                  "verified_frac": stats["verified"] / max(1, stats["slots"] - stats["unpredicted"])})
+    words = (f"followed {stats['slots']} hop slots ({stats['learning_slots']} of them already in the "
+             f"learning record) — {stats['verified_frac'] * 100:.0f} % verified in the predicted "
+             f"channel; stitched into {path.name} ({written / fs_c:,.1f} s at {fs_c:,.0f} S/s)")
+    if wide:
+        words += (f"; {secs_in:,.1f} s of the span would have taken {wide / 2 ** 20:,.1f} MB, the "
+                  f"followed hops {kept / 2 ** 20:,.2f} MB ({100 * kept / wide:.1f} %)")
+    if stats["lost_at_s"] is not None:
+        words += (f"; LOST LOCK at {stats['lost_at_s']:,.2f} s — {max_miss} predicted hops in a row "
+                  "were empty (the pattern changed or the emitter stopped)")
+    if stats["truth_tested"]:
+        words += (f"; against the script, the predicted channel was right for "
+                  f"{100 * stats['truth_right'] / stats['truth_tested']:.0f} % of slots")
+    stats["words"] = words
+    return stats
+
+
+# ---------------------------------------------------------------------------
 # The run
 # ---------------------------------------------------------------------------
 LIMITS = ("The hopset must lie inside the span (a 2.4 MS/s receiver sees part of "
@@ -376,9 +574,19 @@ def run(spec: HopSpec, should_stop=None, stdin=None) -> dict:
         log.info("hops: %s — %s", name, words)
 
     truth = None
+    extra = None
     if spec.source == "scripted":
         stage("loading", "building the scripted test hopper")
-        x, truth = scripted_hopper(spec)
+        if spec.follow:                                   # the script runs on past the learning
+            import copy
+            longer = copy.copy(spec)
+            longer.seconds = float(spec.seconds) + float(spec.follow_s)
+            x_all, truth = scripted_hopper(longer)
+            _TRUTHS[id(spec)] = _TRUTHS.pop(id(longer), {})
+            n_learn = int(float(spec.seconds) * float(spec.input_fs))
+            x, extra = x_all[:n_learn], x_all[n_learn:]
+        else:
+            x, truth = scripted_hopper(spec)
         fs, center = float(spec.input_fs), float(spec.center_hz)
     elif spec.source == "file":
         stage("loading", f"reading {spec.path}")
@@ -450,10 +658,33 @@ def run(spec: HopSpec, should_stop=None, stdin=None) -> dict:
         emitters.append(em)
         all_hops += hl
     all_hops.sort(key=lambda h: h["t0"])
+    pattern = follow_res = None
+    if per and per[0]:
+        from atk_diffusion.cyclo import hop_predict as _hp
+        fine = _hp.refine_starts(per[0], Y, fs_c, max(16, int(round(float(spec.window_s) * fs_c))))
+        pat = _hp.learn(fine, resolution_s=2.0 / fs_c)
+        pattern = {"words": pat.words(), "regular": pat.regular, "predictable": pat.predictable,
+                   "model": pat.model, "score": pat.score, "tested": pat.tested,
+                   "period_s": pat.period_s, "jitter_s": pat.jitter_s, "dwell_s": pat.dwell_s,
+                   "cycle_len": len(pat.cycle), "step": pat.step}
+        if spec.follow:
+            if pat.regular and pat.predictable:
+                stage("following", "the pattern is regular — following it, keeping only the "
+                      "predicted channel", 0.8)
+                blocks = _follow_blocks(spec, fs, x.size, extra, should_stop, stdin)
+                truth_all = truth if truth is not None else None
+                follow_res = follow(pat, Y, chz, center + chz.centres, fs_c, fs, blocks, out, bw,
+                                    float(spec.guard_s), truth=truth_all, truth_offset_hz=center,
+                                    progress=lambda st_: stage("following",
+                                                               f"{st_['slots']} hops followed", 0.9))
+            else:
+                follow_res = {"words": "not followed — " + pat.words(), "slots": 0}
     acc = None
     if truth is not None:
+        truth = [t for t in truth if t[1] <= secs + 1e-9]       # the learning window only
         acc = _hops.hop_accuracy([h for h in all_hops if h["emitter"] == 0], truth)
-        truths = _TRUTHS.pop(id(spec), {})
+        truths = {r: [t for t in tl if t[1] <= secs + 1e-9]
+                  for r, tl in _TRUTHS.pop(id(spec), {}).items()}
         for em in emitters:                     # each found emitter against its own script
             if truths:
                 r = min(truths, key=lambda q: abs(q - em["rate_hz"]))
@@ -468,6 +699,10 @@ def run(spec: HopSpec, should_stop=None, stdin=None) -> dict:
         words = (f"no symbol rate common to the channels cleared the line "
                  f"(best {lr.get('significance', 0.0):.1f} against {lr.get('threshold', 0.0):.1f}) "
                  "— no hopper followed.")
+    if pattern:
+        words += " Pattern: " + pattern["words"]
+    if follow_res:
+        words += " Follow: " + follow_res["words"] + "."
     scored = [em for em in emitters if em.get("accuracy")]
     if scored:
         words += " Against the scripted truth: " + "; ".join(
@@ -484,6 +719,7 @@ def run(spec: HopSpec, should_stop=None, stdin=None) -> dict:
            "rate_threshold": float(lr.get("threshold", 0.0)),
            "rate_best_significance": float(lr.get("significance", 0.0)),
            "emitters": emitters, "hops": all_hops, "accuracy": acc,
+           "pattern": pattern, "follow": follow_res,
            "truth": [list(t) for t in truth] if truth is not None and len(truth) <= 5000 else None,
            "colour": _sig.METHOD_COLOURS["hops"], "elapsed_s": time.time() - t_start}
     tmp = out / "hops_rows.tmp.npz"
