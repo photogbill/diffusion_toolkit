@@ -2365,6 +2365,21 @@ def np_isfinite(z) -> bool:
     return bool(np.all(np.isfinite(np.asarray(z, dtype=float))))
 
 
+def cmd_dwell_run(ctx) -> dict:
+    """The dwell receiver's worker (cyclo.dwell): runs until the spec's
+    duration, Stop (the --stop-file) or the end of stdin."""
+    from atk_diffusion.cyclo import dwell as _dw
+    spec = _dw.DwellSpec.load(ctx.a.spec)
+    if not spec.out_dir:
+        spec.out_dir = str(Path(ctx.a.spec).resolve().parent)
+    rf = ctx.rf(create=True) if spec.record else None
+    ctx.say(f"Dwell on {spec.center_hz / 1e6:,.6f} MHz, {spec.bandwidth_hz / 1e3:,.1f} kHz "
+            f"({spec.source}); states in {spec.out_dir}")
+    res = _dw.run(spec, rf, ctx.should_stop)
+    ctx.say(res.get("words", ""))
+    return res
+
+
 def cmd_hunt_simulate(ctx) -> dict:
     import numpy as np
     from atk_diffusion.experiments.hunter_eval import score
@@ -3462,6 +3477,13 @@ def build_parser() -> argparse.ArgumentParser:
     v.add_argument("--dwell", type=float, default=1.0, help="the fixed scan's dwell")
     v.add_argument("--seed", type=int, default=1)
 
+    p = sub.add_parser("dwell", parents=[common],
+                       help="the dwell receiver's worker (multi-waterfall M5)")
+    s = p.add_subparsers(dest="sub", metavar="ACTION", required=True)
+    v = s.add_parser("run", parents=[common],
+                     help="park on one frequency and accumulate; IQ on stdin or scripted")
+    v.add_argument("--spec", required=True, help="the dwell spec (JSON, written by ATK)")
+
     p = sub.add_parser("vitals", parents=[common], help="CSI vital signs (I1)")
     s = p.add_subparsers(dest="sub", metavar="ACTION", required=True)
     v = s.add_parser("replay", parents=[common], help="a saved ESP32 CSI log")
@@ -3611,6 +3633,7 @@ _COMMANDS = {
     ("products", "import"): cmd_products_import,
     ("products", "reach"): cmd_products_reach,
     ("hunt", "simulate"): cmd_hunt_simulate,
+    ("dwell", "run"): cmd_dwell_run,
     ("vitals", "replay"): cmd_vitals_replay,
     ("repair", "audio"): cmd_repair_audio,
     ("library", "list"): cmd_library_list,

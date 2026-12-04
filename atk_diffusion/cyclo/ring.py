@@ -9,7 +9,7 @@ same `push` / `window` / `get` / `span` / `notes`, the same contiguity rules
 (a gap, an overlap or a retune restarts it, in words) — with its samples in a
 memory-mapped file under the receiver profile:
 
-    rf_data\\profiles\\<profile>\\ring\\wideband_<channels>ch.c64
+    rf_data\\<profile>\\ring\\wideband_<channels>ch.c64
 
 never C:\\ or a user profile (Bill's rule; `ring_path`). The size comes from
 settings (`seconds`), with a STATED maximum (`DISK_RING_MAX_BYTES`, 64 GiB

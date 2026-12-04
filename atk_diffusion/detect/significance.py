@@ -495,7 +495,7 @@ class EmpiricalNull:
 
     `values` are sorted ascending. `source` says where they came from
     ("terminated capture", "quiet stretches of <file>"). Saved under the
-    receiver profile: `rf_data\\profiles\\<profile>\\nulls\\<statistic>.npz`
+    receiver profile: `rf_data\\<profile>\\nulls\\<statistic>.npz`
     (`path_for`)."""
     statistic: str
     values: np.ndarray
