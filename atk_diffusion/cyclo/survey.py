@@ -164,6 +164,15 @@ class Survey:
     def engine(self) -> str:
         return getattr(self.pyr, "engine", "cpu")
 
+    def _resident_ok(self) -> bool:
+        """ABI 5: the channelizer and the pyramid both on the card, and the
+        library has the feed — the channels then never leave the card."""
+        if getattr(self, "_resident_broken", False):
+            return False
+        chz_ok = getattr(self.chz, "can_stay_on_card", None)
+        return (self.engine == "gpu" and callable(chz_ok) and chz_ok()
+                and getattr(self.pyr, "can_feed", lambda: False)())
+
     @property
     def chz_engine(self) -> str:
         return getattr(self.chz, "engine", "numpy (WOLA)")
@@ -211,8 +220,23 @@ class Survey:
         t = time.perf_counter()
         self._tier_check()
         x = np.asarray(iq, np.complex64).ravel()
-        Y = self.chz.push(x)
-        k = self.pyr.push(Y) if Y.shape[1] else 0
+        if self._resident_ok():
+            k = 0
+
+            def sink(pfb):
+                nonlocal k
+                k += self.pyr.feed_pfb(pfb, self.chz.chan_map)
+            try:
+                self.chz.push_resident(x, sink)
+            except Exception:                           # noqa: BLE001
+                # the block is lost (the PFB's state moved on); the next one
+                # takes the round trip — said once, in the log
+                log.warning("the on-card PFB feed failed — back to the round trip",
+                            exc_info=True)
+                self._resident_broken = True
+        else:
+            Y = self.chz.push(x)
+            k = self.pyr.push(Y) if Y.shape[1] else 0
         dt = time.perf_counter() - t
         sig = x.size / self.fs
         self.signal_s += sig
@@ -261,6 +285,8 @@ class Survey:
         ld = self._load or 0.0
         behind = max(0.0, self.busy_s - self.signal_s)
         chw = getattr(self.chz, "engine_words", "the WOLA channelizer (numpy)")
+        if self._resident_ok():
+            chw += " → straight into the accumulator on the card"
         words = (f"{self.chz.channels} channels × {len(self.levels)} levels on "
                  f"{self.engine_words}; channelizer: {chw}; load {ld:.2f}")
         words += (" — keeping up" if ld < 1.0 else

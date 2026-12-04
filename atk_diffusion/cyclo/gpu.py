@@ -352,6 +352,37 @@ class CardPyramid:
         self._pending = buf[:, k * n:].copy()
         return k
 
+    def can_feed(self) -> bool:
+        """True when the library has ABI 5's PFB feed (atkgpu_cyc_feed_pfb)."""
+        try:
+            return bool(self.handle.can_feed())
+        except Exception:                               # noqa: BLE001
+            log.debug("can_feed check failed", exc_info=True)
+            return False
+
+    def feed_pfb(self, pfb, chan_map) -> int:
+        """ABI 5: atk_gpu.Pfb's last block straight into every level, the
+        channels never leaving the card (chan_map[c] = element·nchan + bin).
+        Returns the segments run; the host bookkeeping follows each one."""
+        decays = [a._decay() for a in self.acc.values()]
+        k = self.handle.feed_pfb(pfb, chan_map, [1.0] * len(decays), decays)
+        for _ in range(k):
+            for a in self.acc.values():
+                a.note_segment(1.0)
+        return k
+
+    def waiting(self) -> np.ndarray:
+        """Samples not yet a whole segment: the host's, then the feed ring's."""
+        parts = [self._pending] if self._pending.size else []
+        try:
+            ring = self.handle.feed_read() if self.can_feed() else None
+        except Exception:                               # noqa: BLE001
+            log.warning("could not read the feed ring back", exc_info=True)
+            ring = None
+        if ring is not None and ring.size:
+            parts.append(ring)
+        return np.concatenate(parts, axis=1) if parts else np.zeros((self.C, 0), np.complex64)
+
     def state(self) -> dict:
         return {lv: a.state() for lv, a in self.acc.items()}
 
@@ -360,6 +391,8 @@ class CardPyramid:
 
     def reset(self, why: str = "") -> None:
         self.handle.reset()
+        if self.can_feed():
+            self.handle.feed_reset()
         for a in self.acc.values():
             a.reset(why)
         self._pending = np.zeros((self.C, 0), np.complex64)
@@ -379,7 +412,7 @@ def to_cpu(card: CardPyramid) -> _acc.Pyramid:
         b = cpu.acc[lv]
         b._S = a.sums().astype(np.float64)
         b._W, b._W2, b.segments = a._W, a._W2, a.segments
-    cpu._pending = card._pending.copy()
+    cpu._pending = card.waiting().copy()             # the host's and the feed ring's
     card.close()
     cpu.engine = "cpu"
     return cpu

@@ -290,6 +290,15 @@ class ChannelBank:
     def channels(self) -> int:
         return int(self.centres.size)
 
+    @property
+    def chan_map(self) -> np.ndarray:
+        """Each survey channel's place in the filterbank's [nel][nchan] output:
+        element·nchan + bin (what atk_gpu's PFB feed takes, ABI 5)."""
+        return (self._el * self.nchan + self._bin).astype(np.uint32)
+
+    def can_stay_on_card(self) -> bool:
+        return self.engine == "gpu" and hasattr(self.pfb, "process_keep")
+
     # -- engines ---------------------------------------------------------------
     def _make(self, engine: str):
         args = (self.fs, self.nchan, self.os, self.K, self.atten, self.nel)
@@ -364,6 +373,27 @@ class ChannelBank:
         self.hops += Y.shape[1]
         self.out_index = self.hops
         return Y
+
+    def push_resident(self, x, sink) -> int:
+        """The card engine only: channelize and leave each block on the card,
+        calling sink(pfb_handle) after every block so the consumer (the cyclic
+        feed, ABI 5) takes it there — the channels never come back to the PC.
+        The bookkeeping a seamless move needs is kept exactly as push keeps
+        it. Returns the hops made."""
+        if not self.can_stay_on_card():
+            raise RuntimeError("push_resident needs the card engine")
+        x = np.asarray(x, np.complex64).ravel()
+        made = 0
+        step = max(self.hop, (int(getattr(self.pfb, "max_n", self.card_max_n)) // self.hop) * self.hop)
+        for s in range(0, x.size, step):
+            seg = x[s:s + step]
+            made += int(self.pfb.process_keep(self._elements(seg, self.pos), self.nel))
+            sink(self.pfb)
+            self._tail = np.concatenate([self._tail, seg])[-self._tail_cap:]
+            self.pos += seg.size
+        self.hops += made
+        self.out_index = self.hops
+        return made
 
     def reset(self) -> None:
         self.pfb.reset()
