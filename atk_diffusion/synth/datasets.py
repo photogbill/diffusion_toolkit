@@ -612,7 +612,8 @@ def build_wideband(rf, profile, name: str, n_scenes: int, env=None,
                    splits=(0.8, 0.1, 0.1), classes: list | None = None,
                    compute_tiles: bool = True, progress=None,
                    overwrite: bool = False, cyclic: bool = False,
-                   cyclic_geometry=None) -> dict:
+                   cyclic_geometry=None, stack: bool = False,
+                   stack_geometry=None) -> dict:
     """A wideband detection dataset (ARCHITECTURE §5): `n_scenes` scenes of
     `scene_seconds` (default the profile's tile length) at the profile's
     exact rate — composed for an environment profile (`env`: an
@@ -648,6 +649,18 @@ def build_wideband(rf, profile, name: str, n_scenes: int, env=None,
         from atk_diffusion.cyclo import picture as _pic
         cyc_geom = (cyclic_geometry if isinstance(cyclic_geometry, _pic.CyclicGeometry)
                     else _pic.CyclicGeometry.from_json(cyclic_geometry))
+    stk_geom = None
+    if stack:
+        if not compute_tiles:
+            raise DatasetRefusal("the stack is made on each spectrogram tile's grid; "
+                                 "it needs compute_tiles")
+        from atk_diffusion.detect import stack as _stk
+        stk_geom = (stack_geometry if isinstance(stack_geometry, _stk.StackGeometry)
+                    else _stk.StackGeometry.from_json(stack_geometry))
+        stk_geom.nfft = int(prof.stft.fft_size)
+    stk_files: list[Path] = []
+    stk_meta: dict = {}
+    stk_missing: list[tuple[int, str]] = []
     cyc_files: list[Path] = []
     cyc_meta: dict = {}
     cyc_missing: list[tuple[int, str]] = []
@@ -739,6 +752,15 @@ def build_wideband(rf, profile, name: str, n_scenes: int, env=None,
                             cyc_boxes_n += nb
                         except Exception as e:                  # noqa: BLE001
                             cyc_missing.append((i, f"{type(e).__name__}: {e}"))
+                    if stk_geom is not None:
+                        try:
+                            sp_, smeta = _stack_tiles(d, sp, i, xr, fs, tl, boxes,
+                                                      box_cls, stk_geom)
+                            written.append(sp_)
+                            stk_files.append(sp_)
+                            stk_meta = smeta
+                        except Exception as e:                  # noqa: BLE001
+                            stk_missing.append((i, f"{type(e).__name__}: {e}"))
             if progress is not None:
                 progress(f"{name}: scene {i + 1}/{ns} ({len(r.annotations)} labels)")
     except BaseException:
@@ -779,11 +801,74 @@ def build_wideband(rf, profile, name: str, n_scenes: int, env=None,
             "in cyclic\\ — its own manifest there"
             + (f"; NOT for scene {cyc_missing[0][0]}: {cyc_missing[0][1]}"
                if cyc_missing else ""))
+    if stk_geom is not None:
+        m["stack_picture"] = (
+            f"computed for {len(stk_files)} of {ns} scenes in stack\\ — its own manifest"
+            + (f"; NOT for scene {stk_missing[0][0]}: {stk_missing[0][1]}"
+               if stk_missing else ""))
     out = _finish(rf, d, m, written, "dataset-scene", overwrite, prof)
+    if stk_geom is not None and stk_files:
+        out["stack"] = _stack_manifest(rf, Path(out["path"]), m, d, stk_files,
+                                       stk_meta, stk_missing, ns)
     if cyc_geom is not None and cyc_files:
         out["cyclic"] = _cyclic_manifest(rf, Path(out["path"]), m, d, cyc_files,
                                          cyc_meta, cyc_boxes_n, cyc_missing, ns)
     return out
+
+
+def _stack_tiles(d: Path, split: str, i: int, xr, fs: float, tl, boxes, box_cls,
+                 geom) -> tuple[Path, dict]:
+    """The stack (multi-waterfall M3) of every spectrogram tile of one scene,
+    on the tile's own grid (stack rows repeated onto the tile rows), so the
+    spectrogram tile's boxes apply unchanged. stack/<split>/tiles_NNN.npz."""
+    from atk_diffusion.detect import stack as _stk
+    imgs = []
+    meta: dict = {}
+    for t in tl:
+        s0 = max(0, int(round(t.t0 * fs)))
+        s1 = min(len(xr), int(round(t.t1 * fs)))
+        st = _stk.stack_tile(xr[s0:s1], fs, geom, t0=s0 / fs)
+        meta = st.meta
+        imgs.append(st.upsampled(int(t.rows)))
+    sp = d / "stack" / split / f"tiles_{i:03d}.npz"
+    sp.parent.mkdir(parents=True, exist_ok=True)
+    _save_npz(sp, {"spec": np.stack(imgs).astype(np.float16),
+                   "boxes": np.asarray(boxes, np.float32).reshape(-1, 6),
+                   "box_class": np.asarray(box_cls, np.int32),
+                   "tile_t0": np.array([t.t0 for t in tl], np.float64),
+                   "row_period": np.float64(tl[0].row_period)})
+    return sp, meta
+
+
+def _stack_manifest(rf, root: Path, parent: dict, work: Path, files_, meta: dict,
+                    missing, ns: int) -> dict:
+    """stack/manifest.json: a wideband dataset of stacks with its own file
+    hashes — `picture: "stack"`, the channel list and order, the groups."""
+    sdir = root / "stack"
+    files = {p.relative_to(work / "stack").as_posix(): sha256_file(sdir / p.relative_to(work / "stack"))
+             for p in files_}
+    m = {k: v for k, v in parent.items() if k not in ("files", "path", "stack", "cyclic")}
+    m.update({
+        "name": f"{parent['name']}_stack", "parent": parent["name"],
+        "picture": "stack", "stack": meta,
+        "tiles": (f"stacks of {len(files_)} of {ns} scenes"
+                  + (f"; scene {missing[0][0]} failed: {missing[0][1]}" if missing else "")),
+        "arrays": {"spec": "(N, C, rows, bins) float16 significance (−log10 p), "
+                           "channels as stack.channels, on the spectrogram tile's grid",
+                   "boxes": "(M, 6) float32 [tile, row0, bin0, row1, bin1, family] — "
+                            "the spectrogram tile's own",
+                   "box_class": "(M,) int32 index into classes (-1: not listed)"},
+        "files": dict(sorted(files.items())),
+    })
+    mp = sdir / MANIFEST
+    tmp = mp.with_name(MANIFEST + ".tmp")
+    tmp.write_text(json.dumps(m, indent=2, default=_sigmf._json_default), encoding="utf-8")
+    tmp.replace(mp)
+    try:
+        rf.record(mp, "dataset-manifest", f"dataset {m['name']}")
+    except Exception:                                           # noqa: BLE001
+        pass
+    return dict(m, path=str(sdir))
 
 
 def _cyclic_tiles(d: Path, split: str, i: int, xr, fs: float, tl, anns,

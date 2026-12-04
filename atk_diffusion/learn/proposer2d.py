@@ -186,9 +186,12 @@ class NoResizeTransform(GeneralizedRCNNTransform):
     dataset) and pad to a multiple of 32, nothing else. A tile of any other
     shape than the one trained on is refused."""
 
-    def __init__(self, tile_shape, mean: float, std: float):
-        super().__init__(min(tile_shape), max(tile_shape), [float(mean)],
-                         [float(std)], size_divisible=32)
+    def __init__(self, tile_shape, mean, std):
+        # one value, or one per input channel (a stack — multi-waterfall M4)
+        mean = [float(v) for v in np.atleast_1d(mean)]
+        std = [float(v) for v in np.atleast_1d(std)]
+        super().__init__(min(tile_shape), max(tile_shape), mean, std,
+                         size_divisible=32)
         self.tile_shape = (int(tile_shape[0]), int(tile_shape[1]))
 
     def resize(self, image, target=None):
@@ -266,25 +269,35 @@ def build_model(families=_classes.FAMILIES, tile_shape=(512, 1024),
                 finest_level: int = 3, score_thresh: float = 0.05,
                 nms_thresh: float = 0.5, detections_per_img: int = 100,
                 topk_candidates: int = 1000,
-                center_sampling_radius: float = 1.5):
+                center_sampling_radius: float = 1.5, in_ch: int = 1,
+                channel_norms=None, channels=None):
     """The proposer, untrained. `model.arch` holds everything needed to
-    build it again (it goes into the card)."""
+    build it again (it goes into the card). `in_ch` > 1 is the stack finder
+    (multi-waterfall M4): `channel_norms` one TileNorm per channel, applied
+    inside the graph; `channels` their names, in order — a model never meets
+    a stack of another composition."""
     norm = norm or K.TileNorm()
     fams = list(families)
-    body = ThinResNet2d(1, width)
+    in_ch = int(in_ch)
+    cn = list(channel_norms or [norm] * in_ch)
+    if len(cn) != in_ch:
+        raise ValueError(f"{in_ch} input channels need {in_ch} channel norms; got {len(cn)}")
+    means = [n.mean_db for n in cn]
+    stds = [n.std_db for n in cn]
+    body = ThinResNet2d(in_ch, width)
     backbone = ProposerBackbone(body, fpn_channels, finest_level)
     n_levels = 7 - int(finest_level) + 1
     sizes = tuple((2 ** (int(finest_level) + i),) for i in range(n_levels))
     anchors = AnchorGenerator(sizes, ((1.0,),) * n_levels)
     head = SignalFCOSHead(int(fpn_channels), len(fams), int(head_convs))
     model = FCOS(backbone, num_classes=len(fams), min_size=min(tile_shape),
-                 max_size=max(tile_shape), image_mean=[norm.mean_db],
-                 image_std=[norm.std_db], anchor_generator=anchors, head=head,
+                 max_size=max(tile_shape), image_mean=means,
+                 image_std=stds, anchor_generator=anchors, head=head,
                  center_sampling_radius=float(center_sampling_radius),
                  score_thresh=float(score_thresh), nms_thresh=float(nms_thresh),
                  detections_per_img=int(detections_per_img),
                  topk_candidates=int(topk_candidates))
-    model.transform = NoResizeTransform(tile_shape, norm.mean_db, norm.std_db)
+    model.transform = NoResizeTransform(tile_shape, means, stds)
     model.arch = {"name": "fcos_thin_resnet18_fpn", "families": fams,
                   "tile_shape": [int(tile_shape[0]), int(tile_shape[1])],
                   "norm": norm.to_json(), "width": int(width),
@@ -296,7 +309,12 @@ def build_model(families=_classes.FAMILIES, tile_shape=(512, 1024),
                   "nms_thresh": float(nms_thresh),
                   "detections_per_img": int(detections_per_img),
                   "topk_candidates": int(topk_candidates),
-                  "center_sampling_radius": float(center_sampling_radius)}
+                  "center_sampling_radius": float(center_sampling_radius),
+                  "in_ch": in_ch}
+    if in_ch > 1 or channel_norms is not None:
+        model.arch["channel_norms"] = [n.to_json() for n in cn]
+    if channels is not None:
+        model.arch["channels"] = [str(c) for c in channels]
     return model
 
 
@@ -307,7 +325,10 @@ def build_from_arch(arch: dict):
                        a["fpn_channels"], a["head_convs"], a["finest_level"],
                        a["score_thresh"], a["nms_thresh"],
                        a["detections_per_img"], a["topk_candidates"],
-                       a.get("center_sampling_radius", 1.5))
+                       a.get("center_sampling_radius", 1.5), int(a.get("in_ch", 1)),
+                       ([K.TileNorm.from_json(d) for d in a["channel_norms"]]
+                        if a.get("channel_norms") else None),
+                       a.get("channels"))
 
 
 class ProposerExport(nn.Module):
@@ -508,7 +529,7 @@ def verify_export(path, wrapper, tiles: list[np.ndarray], floor: float) -> dict:
     cmp = _compare_detections(floor)
     worst = {"boxes": 0.0, "scores": 0.0}
     for i, t in enumerate(tiles):
-        x = np.asarray(t, np.float32)[None, None]
+        x = X.tile_batch(np.asarray(t, np.float32))
         with torch.no_grad():
             ref = [v.cpu().numpy() for v in wrapper(torch.from_numpy(x))]
         got = sess.run(None, {"tile": x})
@@ -519,6 +540,27 @@ def verify_export(path, wrapper, tiles: list[np.ndarray], floor: float) -> dict:
             return {"ok": False, "cases": i + 1, "max_abs_diff": worst,
                     "why": f"tile {i}: {why}"}
     return {"ok": True, "cases": len(tiles), "max_abs_diff": worst, "why": ""}
+
+
+def stack_norms(ds, channels: int, n_tiles: int = 64, seed: int = 0,
+                clip_hi: float = 30.0) -> list:
+    """One TileNorm per stack channel (multi-waterfall M4): clip to
+    [0, clip_hi] significance, mean and std from up to `n_tiles` training
+    tiles — applied inside the graph, so the card carries them."""
+    rng = np.random.default_rng(seed)
+    idx = rng.choice(len(ds.tiles), size=min(n_tiles, len(ds.tiles)), replace=False)
+    vals = [[] for _ in range(channels)]
+    for i in idx:
+        x = ds.tiles.spec(int(i))                 # the subset already applied
+        for c in range(channels):
+            vals[c].append(np.clip(x[c], 0.0, clip_hi).ravel()[::7])
+    out = []
+    for c in range(channels):
+        v = np.concatenate(vals[c]) if vals[c] else np.zeros(1)
+        out.append(K.TileNorm(clip_lo_db=0.0, clip_hi_db=float(clip_hi),
+                              mean_db=float(v.mean()), std_db=float(max(v.std(), 1e-3)),
+                              applied_by="graph"))
+    return out
 
 
 def train(rf, profile: str, dataset_dir, out_name: str, epochs: int = 24, *,
@@ -532,7 +574,8 @@ def train(rf, profile: str, dataset_dir, out_name: str, epochs: int = 24, *,
           detections_per_img: int = 100, latency_repeats: int = 20,
           latency_threads: int | None = None, amp: bool = True,
           num_workers: int = 0, overwrite: bool = False,
-          resume_from=None, progress=None, kind: str = KIND) -> Path:
+          resume_from=None, progress=None, kind: str = KIND,
+          channels_keep=None) -> Path:
     """Train the 2D proposer on a wideband dataset of `profile`, export it to
     ONNX, verify the export, measure it, and save it with its card.
 
@@ -565,9 +608,14 @@ def train(rf, profile: str, dataset_dir, out_name: str, epochs: int = 24, *,
     policy = K.BoxPolicy(tuple(_classes.FAMILIES),
                          float(min_box_px if min_box_px is not None
                                else stride0 + 2), negatives)
+    stacked = manifest.get("picture") == "stack"
+    names = list((manifest.get("stack") or {}).get("channels") or [])
+    if stacked and channels_keep is not None:
+        names = [names[i] for i in channels_keep]
     train_ds = D.WidebandTiles(dataset_dir, "train", profile, manifest=manifest,
                                policy=policy, train=True, max_tiles=max_tiles,
-                               seed=seed)
+                               seed=seed,
+                               channels_keep=channels_keep if stacked else None)
     if len(train_ds) == 0:
         raise K.DatasetRefused(f"the dataset {manifest.get('name')!r} has no "
                                "training tiles.")
@@ -577,6 +625,9 @@ def train(rf, profile: str, dataset_dir, out_name: str, epochs: int = 24, *,
         run.log(f"note: the manifest's STFT geometry says {stft['tile_rows']} "
                 f"rows a tile; the tiles have {rows}. The card records both.")
     ssl_card = None
+    if pretrained and stacked:
+        raise _cards.CardRefusal("a pretrained backbone has one input channel; the "
+                                 "stack finder has several — train it from scratch")
     if pretrained:
         ssl_card = _cards.load(pretrained, expect_kind="ssl_backbone",
                                for_profile=profile)
@@ -598,10 +649,23 @@ def train(rf, profile: str, dataset_dir, out_name: str, epochs: int = 24, *,
         run.log(f"tile normalisation from the training tiles: clip to "
                 f"[{norm.clip_lo_db:g}, {norm.clip_hi_db:g}] dB, mean "
                 f"{norm.mean_db:.2f} dB, std {norm.std_db:.2f} dB")
-    train_ds.norm = norm
+    channel_norms = None
+    if stacked:
+        channel_norms = stack_norms(train_ds, len(names), seed=seed)
+        norm = channel_norms[0]
+        run.log("stack: " + ", ".join(f"{nm} (mean {n.mean_db:.2f}, std {n.std_db:.2f})"
+                                      for nm, n in zip(names, channel_norms)))
+        train_ds.norm = channel_norms
+    else:
+        train_ds.norm = norm
     model = build_model(policy.families, (rows, bins), norm, width,
                         fpn_channels, head_convs, finest_level, score_thresh,
-                        nms_thresh, detections_per_img)
+                        nms_thresh, detections_per_img,
+                        in_ch=len(names) if stacked else 1,
+                        channel_norms=channel_norms,
+                        channels=names if stacked else None)
+    if stacked and channels_keep is not None:
+        model.arch["channels_keep"] = [int(c) for c in channels_keep]
     if pretrained:
         from atk_diffusion.learn import ssl as _ssl
         rep = _ssl.load_backbone_into(model, pretrained, profile=profile)
@@ -676,17 +740,22 @@ def save_trained(rf, profile: str, model, model_dir, *, dataset_dir,
     if eval_split and K.split_files(dataset_dir, eval_split, "wideband"):
         eval_ds = D.WidebandTiles(dataset_dir, eval_split, profile,
                                   manifest=manifest, policy=policy, norm=norm,
-                                  train=False)
+                                  train=False, channels_keep=arch.get("channels_keep"))
     wrapper = ProposerExport(model, norm).eval()
     sample = ([eval_ds.tiles.spec(i) for i in range(min(3, len(eval_ds)))]
               if eval_ds is not None else [])
     if not sample:
-        sample = [K.TileSet(dataset_dir, "train", manifest, max_tiles=1).spec(0)]
+        ts = K.TileSet(dataset_dir, "train", manifest, max_tiles=1)
+        ts.channels_keep = arch.get("channels_keep")
+        sample = [ts.spec(0)]
     rng = np.random.default_rng(seed)
-    sample.append((10 * np.log10(rng.exponential(1.0, (rows, bins)))
-                   ).astype(np.float32))
+    noise = (10 * np.log10(rng.exponential(1.0, (rows, bins)))).astype(np.float32)
+    if sample[0].ndim == 3:                       # a stack: one noise picture per channel
+        noise = np.stack([np.clip(rng.exponential(1.0, (rows, bins)) / np.log(10), 0, 30)
+                          for _ in range(sample[0].shape[0])]).astype(np.float32)
+    sample.append(noise)
     onnx_path = model_dir / X.ONNX_FILE
-    X.export(wrapper, (torch.from_numpy(sample[0][None, None]),), onnx_path,
+    X.export(wrapper, (torch.from_numpy(X.tile_batch(sample[0])),), onnx_path,
              ("tile",), ("boxes", "scores", "labels"))
     check = verify_export(onnx_path, wrapper, sample, score_thresh)
     if not check["ok"]:
@@ -699,7 +768,7 @@ def save_trained(rf, profile: str, model, model_dir, *, dataset_dir,
                                "saved as a model.")
     run.log(f"ONNX export verified against PyTorch on {check['cases']} tiles "
             f"(largest box difference {check['max_abs_diff']['boxes']:.2g} px)")
-    lat = X.latency(onnx_path, {"tile": sample[0][None, None]},
+    lat = X.latency(onnx_path, {"tile": X.tile_batch(sample[0])},
                     repeats=latency_repeats, threads=latency_threads)
     run.log(f"CPU latency {lat['p50_ms']:.1f} ms a tile (median; p95 "
             f"{lat['p95_ms']:.1f} ms) on {lat['machine']}, threads "
@@ -708,10 +777,13 @@ def save_trained(rf, profile: str, model, model_dir, *, dataset_dir,
     counts = np.asarray(counts)
     card = _cards.new_card(
         name, kind, profile,
-        input={"tile": {"shape": [1, 1, rows, bins], "rows": rows, "bins": bins},
+        input={"tile": {"shape": [1, int(arch.get("in_ch", 1)), rows, bins],
+                        "rows": rows, "bins": bins,
+                        **({"channels": arch["channels"]} if arch.get("channels") else {})},
                "stft": stft,
                **({"picture": manifest["cyclic"]} if manifest.get("cyclic")
                   else {}),
+               **({"stack": manifest["stack"]} if manifest.get("stack") else {}),
                # the HOST normalises nothing (detect.onnx_models reads this);
                # the graph's own clip and mean/std are recorded beside it
                "normalize": "none", "graph_normalize": norm.to_json(),

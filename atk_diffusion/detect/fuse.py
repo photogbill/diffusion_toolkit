@@ -535,9 +535,22 @@ class Finders:
         self.floor = floor
         self.waterfall = None
         self.cyclic_model = None
+        self.waterfall_is_stack = False
         if waterfall is not None:
-            from atk_diffusion.detect.onnx_models import Proposer2D
-            self.waterfall = Proposer2D(waterfall, self.pid)
+            # a stack finder (multi-waterfall M4) takes the waterfall's place:
+            # it is the learned finder on every detector's waterfall at once
+            from atk_diffusion import cards as _cards
+            try:
+                kind = _cards.load(waterfall).kind
+            except Exception:                               # noqa: BLE001
+                kind = ""
+            if kind == "proposer_stack":
+                from atk_diffusion.detect.stack_finder import StackFinder
+                self.waterfall = StackFinder(waterfall, self.pid)
+                self.waterfall_is_stack = True
+            else:
+                from atk_diffusion.detect.onnx_models import Proposer2D
+                self.waterfall = Proposer2D(waterfall, self.pid)
         if cyclic_model is not None:
             from atk_diffusion.detect.cyclic_finder import CyclicFinder
             self.cyclic_model = CyclicFinder(cyclic_model, self.pid)
@@ -572,7 +585,13 @@ class Finders:
                 self._note("energy", e)
             if self.waterfall is not None:
                 try:
-                    out["waterfall"] += self.waterfall.run(t, min_score=0.0)
+                    if self.waterfall_is_stack:
+                        s0 = max(0, int(round(t.t0 * fs)))
+                        s1 = min(len(x), int(round(t.t1 * fs)))
+                        out["waterfall"] += self.waterfall.run(
+                            x[s0:s1], fs, center_hz, t0=s0 / fs, min_score=0.0)
+                    else:
+                        out["waterfall"] += self.waterfall.run(t, min_score=0.0)
                 except Exception as e:                      # noqa: BLE001
                     self._note("waterfall", e)
             if self.cyclic_model is not None:

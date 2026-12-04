@@ -600,8 +600,14 @@ class TileSet:
         self.files = split_files(self.dir, split, "wideband")
         self.refs: list[TileRef] = []
         self.shape = None
+        #: a stack dataset (multi-waterfall M3) holds (N, C, rows, bins)
+        self.stacked = manifest.get("picture") == "stack"
+        self.channels = 1
         for fi, f in enumerate(self.files):
             shp = npz_member_shape(f, "spec")
+            if self.stacked and shp is not None and len(shp) == 4:
+                self.channels = int(shp[1])
+                shp = (shp[0], shp[2], shp[3])
             if shp is None or len(shp) != 3:
                 raise DatasetRefused(f"{f.name} has no (N, rows, bins) 'spec' "
                                      "array (ARCHITECTURE §5).")
@@ -647,10 +653,15 @@ class TileSet:
     def __len__(self) -> int:
         return len(self.refs)
 
+    #: a stack's channel subset (the ablation, multi-waterfall M4); None = all
+    channels_keep = None
+
     def spec(self, i: int) -> np.ndarray:
         r = self.refs[i]
-        return np.asarray(self._cache.get(r.file)["spec"][r.local],
-                          dtype=np.float32)
+        x = np.asarray(self._cache.get(r.file)["spec"][r.local], dtype=np.float32)
+        if self.channels_keep is not None and x.ndim == 3:
+            x = x[list(self.channels_keep)]
+        return x
 
     def file_order(self, rng: np.random.Generator | None = None) -> list[int]:
         by_file: dict[int, list[int]] = {}

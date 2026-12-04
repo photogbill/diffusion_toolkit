@@ -191,6 +191,13 @@ class OnnxRunner:
         return dict(zip(self.outputs, got))
 
 
+def tile_batch(x) -> np.ndarray:
+    """A tile as the proposer's batch: [1, 1, rows, bins] for a spectrogram
+    or a cyclic picture, [1, C, rows, bins] for a stack (multi-waterfall M4)."""
+    x = np.asarray(x, np.float32)
+    return x[None] if x.ndim == 3 else x[None, None]
+
+
 def host_normalize(spec, norm) -> np.ndarray:
     """What the HOST does to a tile before the proposer, per the card's
     `input.normalize` — through `detect.onnx_models.normalize_tile` (the
@@ -221,12 +228,12 @@ def run_proposer(runner: OnnxRunner, tiles, indices=None) -> list[dict]:
     for i in (range(n) if indices is None else indices):
         x = tiles.spec(i) if hasattr(tiles, "spec") else np.asarray(tiles[i])
         x = np.asarray(x, np.float32)
-        if shape and tuple(x.shape) != tuple(shape[-2:]):
+        if shape and tuple(x.shape[-2:]) != tuple(shape[-2:]):
             raise ValueError(f"this proposer takes tiles of {shape[-2]}×"
                              f"{shape[-1]}; this tile is {x.shape[0]}×"
                              f"{x.shape[1]}. A model never meets a spectrogram "
                              "of a geometry it was not trained on.")
-        r = runner.run(tile=host_normalize(x, norm)[None, None])
+        r = runner.run(tile=tile_batch(host_normalize(x, norm)))
         out.append({"boxes": r["boxes"].reshape(-1, 4), "scores": r["scores"],
                     "labels": r["labels"]})
     return out

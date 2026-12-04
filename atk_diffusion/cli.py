@@ -88,6 +88,7 @@ TRAIN_KINDS = {
     "anomaly":     "the flow-anomaly model (research, CyberWolf)",
     "proposer_cyclic": "the cyclic finder (the 2D proposer's FCOS on the cyclic picture) from a wideband dataset built with --cyclic",
     "fuser":       "the fuser: one calibrated score from the energy, cyclic and learned finders",
+    "proposer_stack": "the stack finder (the 2D proposer's FCOS on every detector's waterfall at once) from a wideband dataset built with --stack",
     "audioclass":  "the audio recognizer (a signal by how it SOUNDS) from a library audio dataset",
 }
 
@@ -766,12 +767,18 @@ def cmd_synth_wideband(ctx) -> dict:
                          classes=_words(a.classes) if a.classes else None,
                          compute_tiles=not a.no_tiles, progress=ctx.progress,
                          overwrite=bool(a.overwrite), cyclic=bool(a.cyclic),
-                         cyclic_geometry={"rows": int(a.cyclic_rows)})
+                         cyclic_geometry={"rows": int(a.cyclic_rows)},
+                         stack=bool(getattr(a, "stack", False)),
+                         stack_geometry={"rows": int(getattr(a, "stack_rows", 32))})
     _dataset_lines(ctx, m)
     if m.get("cyclic"):
         ctx.say(f"cyclic picture: {m['cyclic'].get('tiles')} — {m['cyclic'].get('path')}")
     elif a.cyclic:
         ctx.say(f"cyclic picture: {m.get('cyclic_picture', 'not written')}")
+    if m.get("stack"):
+        ctx.say(f"stack: {m['stack'].get('tiles')} — {m['stack'].get('path')}")
+    elif getattr(a, "stack", False):
+        ctx.say(f"stack: {m.get('stack_picture', 'not written')}")
     return m
 
 
@@ -919,6 +926,19 @@ def _train_proposer_cyclic(ctx, rf, pid):
                               overwrite=bool(a.overwrite), resume_from=a.resume,
                               progress=ctx.progress)
     return _saved_model(ctx, d, "the cyclic finder")
+
+
+def _train_proposer_stack(ctx, rf, pid):
+    from atk_diffusion.learn import proposer_stack
+    a = ctx.a
+    d = proposer_stack.train(rf, pid, _dataset_dir(rf, pid, a.dataset), a.name,
+                             int(a.epochs), drop=_words(a.drop_channel) if a.drop_channel else None,
+                             batch_size=int(a.batch_size), lr=float(a.lr or 1e-3),
+                             width=int(a.width), device=a.device, seed=int(a.seed),
+                             threads=a.threads, max_tiles=a.max_tiles, amp=not a.no_amp,
+                             overwrite=bool(a.overwrite), resume_from=a.resume,
+                             progress=ctx.progress)
+    return _saved_model(ctx, d, "the stack finder")
 
 
 def _train_fuser(ctx, rf, pid):
@@ -1276,6 +1296,7 @@ _TRAINERS = {"proposer": _train_proposer, "classifier": _train_classifier,
              "genclass": _train_genclass, "beacon": _train_beacon,
              "anomaly": _train_anomaly,
              "proposer_cyclic": _train_proposer_cyclic, "fuser": _train_fuser,
+             "proposer_stack": _train_proposer_stack,
              "audioclass": _train_audioclass}
 #: kinds that are not per receiver profile (no --profile needed)
 _NO_PROFILE = ("radiomap", "position", "vitals", "anomaly")
@@ -2893,6 +2914,21 @@ def _add_train_parsers(sub, common) -> None:
     p.add_argument("--overwrite", action="store_true")
     dev(p)
 
+    p = kind("proposer_stack")
+    p.add_argument("--dataset", required=True,
+                   help="a wideband dataset built with --stack (its stack view is used)")
+    p.add_argument("--epochs", type=int, default=24)
+    p.add_argument("--drop-channel", default=None,
+                   help="leave these stack channels out (comma list) — the ablation")
+    p.add_argument("--batch-size", type=int, default=8)
+    p.add_argument("--lr", type=float, default=None)
+    p.add_argument("--width", type=int, default=16, help="backbone width")
+    p.add_argument("--max-tiles", type=int, default=None, help="cap the training tiles")
+    p.add_argument("--resume", default=None, help="a checkpoint to resume from")
+    p.add_argument("--no-amp", action="store_true", help="no mixed precision on the GPU")
+    p.add_argument("--overwrite", action="store_true")
+    dev(p)
+
     p = kind("fuser")
     p.add_argument("--dataset", required=True, help="a wideband dataset (its scenes are run)")
     p.add_argument("--waterfall", default=None, help="a trained 2D proposer (optional)")
@@ -3307,6 +3343,11 @@ def build_parser() -> argparse.ArgumentParser:
                    help="also write the cyclic picture of every tile (for the cyclic finder)")
     v.add_argument("--cyclic-rows", type=int, default=16,
                    help="time rows of each cyclic picture (fewer rows: finer α)")
+    v.add_argument("--stack", action="store_true",
+                   help="also write the stack of every tile: every detector as a "
+                        "waterfall, in significance (multi-waterfall M3)")
+    v.add_argument("--stack-rows", type=int, default=32,
+                   help="time rows of each stack before it is laid on the tile grid")
     v.add_argument("--seed", type=int, default=0)
     v.add_argument("--overwrite", action="store_true")
     v = s.add_parser("cabled", parents=[common],

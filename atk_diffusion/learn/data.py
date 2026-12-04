@@ -191,11 +191,15 @@ class WidebandTiles(Dataset):
                  manifest: dict | None = None, policy: K.BoxPolicy | None = None,
                  norm: TileNorm | None = None, normalize: str = "clip",
                  train: bool = False, max_tiles: int | None = None,
-                 seed: int = 0, rf=None, cache_files: int = 2):
+                 seed: int = 0, rf=None, cache_files: int = 2,
+                 channels_keep=None):
+        self.channels_keep = (None if channels_keep is None
+                              else [int(c) for c in channels_keep])
         self.manifest = manifest or K.open_dataset(dataset_dir, profile,
                                                    "wideband", rf=rf)
         self.tiles = K.TileSet(dataset_dir, split, self.manifest,
                                cache_files=cache_files, max_tiles=max_tiles)
+        self.tiles.channels_keep = self.channels_keep
         self.policy = policy or K.BoxPolicy()
         self.norm = norm or TileNorm()
         if normalize not in ("clip", "full"):
@@ -227,19 +231,29 @@ class WidebandTiles(Dataset):
 
     def __getitem__(self, i: int):
         x = self.tiles.spec(i)
-        x = self.norm.apply(x) if self.normalize == "full" else self.norm.clip(x)
+        if x.ndim == 3:
+            # a stack (multi-waterfall M3/M4): [C, rows, bins], every channel
+            # in significance; `channels_keep` drops channels (the ablation);
+            # each channel clipped / normalised by its own TileNorm
+            norms = self.norm if isinstance(self.norm, (list, tuple)) else [self.norm] * x.shape[0]
+            x = np.stack([(n.apply(c) if self.normalize == "full" else n.clip(c))
+                          for n, c in zip(norms, x)])
+        else:
+            x = self.norm.apply(x) if self.normalize == "full" else self.norm.clip(x)
         b, lab = self.target_rc(i)
-        rows, bins = x.shape
+        rows, bins = x.shape[-2:]
         if self.train:
             if self.rng.random() < 0.5:                 # time reversal
-                x = x[::-1]
+                x = x[..., ::-1, :]
                 b = b.copy()
                 b[:, [0, 2]] = rows - b[:, [2, 0]]
             if self.flip_bins and self.rng.random() < 0.5:   # spectral inversion
-                x = x[:, ::-1]
+                x = x[..., ::-1]
                 b = b.copy()
                 b[:, [1, 3]] = bins - b[:, [3, 1]]
-        img = torch.from_numpy(np.ascontiguousarray(x, np.float32))[None]
+        img = torch.from_numpy(np.ascontiguousarray(x, np.float32))
+        if img.ndim == 2:
+            img = img[None]
         rc = torch.from_numpy(np.ascontiguousarray(b, np.float32)).reshape(-1, 4)
         xyxy = rc[:, [1, 0, 3, 2]].contiguous()
         return img, {"boxes": xyxy, "boxes_rc": rc,
