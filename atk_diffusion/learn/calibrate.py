@@ -539,12 +539,15 @@ def calibrate_classifier(rf, profile: str, model_dir, dataset_dir,
 
 def calibrate_proposer(rf, profile: str, model_dir, dataset_dir,
                        split: str = "val", threads: int | None = 1,
-                       update_card: bool = True, progress=None):
+                       update_card: bool = True, progress=None,
+                       kind: str = "proposer2d"):
     """Platt scaling and the operating threshold (best F1) for a saved
     proposer, measured through its ONNX graph on `split` of a wideband
     dataset of this profile. Writes `card.calibration`; returns the card."""
     from atk_diffusion.learn import export as X
-    runner = X.OnnxRunner(model_dir, "proposer2d", for_profile=profile,
+    # kind: "proposer_cyclic" for the cyclic finder (the same FCOS on the
+    # cyclic picture, Model Training plan P5)
+    runner = X.OnnxRunner(model_dir, kind, for_profile=profile,
                           threads=threads)
     card = runner.card
     m = K.open_dataset(dataset_dir, profile, "wideband", rf=rf)

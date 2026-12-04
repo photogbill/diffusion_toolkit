@@ -236,7 +236,7 @@ def _finish(rf, work: Path, manifest: dict, written: list[Path], kind: str,
     write it, and record everything in the write log."""
     d, old = _target(rf, prof, manifest["name"], overwrite)
     if old is not None:
-        for rel in list(old.get("files", {})) + [MANIFEST]:
+        for rel in list(old.get("files", {})) + [MANIFEST, f"cyclic/{MANIFEST}"]:
             p = d / rel
             if p.exists():
                 p.unlink()
@@ -611,13 +611,22 @@ def build_wideband(rf, profile, name: str, n_scenes: int, env=None,
                    scene_seconds: float | None = None, *,
                    splits=(0.8, 0.1, 0.1), classes: list | None = None,
                    compute_tiles: bool = True, progress=None,
-                   overwrite: bool = False) -> dict:
+                   overwrite: bool = False, cyclic: bool = False,
+                   cyclic_geometry=None) -> dict:
     """A wideband detection dataset (ARCHITECTURE §5): `n_scenes` scenes of
     `scene_seconds` (default the profile's tile length) at the profile's
     exact rate — composed for an environment profile (`env`: an
     EnvironmentProfile or a region id) or, with env=None, generic — written
     as SigMF pairs in the profile's own datatype with their labels as
-    annotations, plus their tiles and pixel boxes. Returns the manifest."""
+    annotations, plus their tiles and pixel boxes. Returns the manifest.
+
+    `cyclic=True` (Model Training plan P5) also writes the CYCLIC PICTURE of
+    every tile (`cyclo.picture`: time × cycle frequency, non-conjugate and
+    conjugate side by side) under `cyclic\\<split>\\tiles_NNN.npz`, with each
+    signal's known symbol rate (and, for conjugate classes, twice its carrier
+    offset) mapped into (row, column) boxes, and a manifest of its own in
+    `cyclic\\` — a wideband dataset the cyclic finder (`proposer_cyclic`)
+    trains on exactly as the 2D proposer trains on the spectrogram tiles."""
     from atk_diffusion.synth import environments as _env
     from atk_diffusion.synth import scene as _scene
     prof = _profile(rf, profile)
@@ -631,6 +640,18 @@ def build_wideband(rf, profile, name: str, n_scenes: int, env=None,
         raise DatasetRefusal(f"a {secs:g} s scene is shorter than one "
                              f"{prof.stft.fft_size}-point frame")
     envp = _env.resolve(rf, env) if env is not None else None
+    cyc_geom = None
+    if cyclic:
+        if not compute_tiles:
+            raise DatasetRefusal("the cyclic picture is made beside each "
+                                 "spectrogram tile; it needs compute_tiles")
+        from atk_diffusion.cyclo import picture as _pic
+        cyc_geom = (cyclic_geometry if isinstance(cyclic_geometry, _pic.CyclicGeometry)
+                    else _pic.CyclicGeometry.from_json(cyclic_geometry))
+    cyc_files: list[Path] = []
+    cyc_meta: dict = {}
+    cyc_missing: list[tuple[int, str]] = []
+    cyc_boxes_n = 0
     if classes is not None:
         bad = [c for c in classes if _classes.get(c) is None]
         if bad:
@@ -707,6 +728,17 @@ def build_wideband(rf, profile, name: str, n_scenes: int, env=None,
                         "row_period": np.float64(tl[0].row_period),
                         "bin_hz": np.float64(tl[0].bin_hz)})
                     written.append(tp)
+                    if cyc_geom is not None:
+                        try:
+                            cp, cmeta, nb = _cyclic_tiles(d, sp, i, xr, fs, tl,
+                                                          r.annotations, cls_list,
+                                                          cyc_geom)
+                            written.append(cp)
+                            cyc_files.append(cp)
+                            cyc_meta = cmeta
+                            cyc_boxes_n += nb
+                        except Exception as e:                  # noqa: BLE001
+                            cyc_missing.append((i, f"{type(e).__name__}: {e}"))
             if progress is not None:
                 progress(f"{name}: scene {i + 1}/{ns} ({len(r.annotations)} labels)")
     except BaseException:
@@ -741,7 +773,99 @@ def build_wideband(rf, profile, name: str, n_scenes: int, env=None,
                   ["no environment profile: random classes, offsets and times"])
         + notes,
     })
-    return _finish(rf, d, m, written, "dataset-scene", overwrite, prof)
+    if cyc_geom is not None:
+        m["cyclic_picture"] = (
+            f"computed for {len(cyc_files)} of {ns} scenes ({cyc_boxes_n} boxes) "
+            "in cyclic\\ — its own manifest there"
+            + (f"; NOT for scene {cyc_missing[0][0]}: {cyc_missing[0][1]}"
+               if cyc_missing else ""))
+    out = _finish(rf, d, m, written, "dataset-scene", overwrite, prof)
+    if cyc_geom is not None and cyc_files:
+        out["cyclic"] = _cyclic_manifest(rf, Path(out["path"]), m, d, cyc_files,
+                                         cyc_meta, cyc_boxes_n, cyc_missing, ns)
+    return out
+
+
+def _cyclic_tiles(d: Path, split: str, i: int, xr, fs: float, tl, anns,
+                  cls_list: list, geom) -> tuple[Path, dict, int]:
+    """The cyclic picture of every spectrogram tile of one scene, with its
+    boxes, written to cyclic/<split>/tiles_NNN.npz. Returns (path, the
+    picture's meta, boxes written)."""
+    from atk_diffusion.cyclo import picture as _pic
+    sigs = []
+    for a in anns:
+        ex = a.extra or {}
+        sigs.append({"t0": a.sample_start / fs,
+                     "t1": (a.sample_start + a.sample_count) / fs,
+                     "symbol_rate_hz": float(ex.get("atk:symbol_rate", 0.0) or 0.0),
+                     "carrier_offset_hz": float(ex.get("atk:carrier_offset_hz", 0.0) or 0.0),
+                     "cls": a.label, "family": ex.get("atk:family")})
+    imgs, boxes, bcls, t0s = [], [], [], []
+    meta: dict = {}
+    for ti, t in enumerate(tl):
+        s0 = max(0, int(round(t.t0 * fs)))
+        s1 = min(len(xr), int(round(t.t1 * fs)))
+        ct = _pic.cyclic_tile(xr[s0:s1], fs, geom, t0=s0 / fs)
+        meta = ct.meta
+        imgs.append(ct.side_by_side())
+        t0s.append(ct.t0)
+        b, c = _pic.boxes_for(sigs, ct.t0, ct.rows, ct.row_seconds, fs, geom,
+                              classes=cls_list)
+        for row, ci in zip(b, c):
+            boxes.append([ti, row[0], row[1], row[2], row[3], row[4]])
+            bcls.append(int(ci))
+    cp = d / "cyclic" / split / f"tiles_{i:03d}.npz"
+    cp.parent.mkdir(parents=True, exist_ok=True)
+    _save_npz(cp, {"spec": np.stack(imgs).astype(np.float16),
+                   "boxes": np.asarray(boxes, np.float32).reshape(-1, 6),
+                   "box_class": np.asarray(bcls, np.int32),
+                   "tile_t0": np.asarray(t0s, np.float64),
+                   "row_period": np.float64(meta.get("row_seconds", 0.0))})
+    return cp, meta, len(boxes)
+
+
+def _cyclic_manifest(rf, root: Path, parent: dict, work: Path, cyc_files,
+                     meta: dict, n_boxes: int, missing, ns: int) -> dict:
+    """Write cyclic/manifest.json: a wideband dataset of cyclic pictures,
+    with its own file hashes, so `learn.common.open_dataset` and the 2D
+    proposer's trainer read it unchanged."""
+    cdir = root / "cyclic"
+    files = {}
+    for p in cyc_files:
+        rel = p.relative_to(work / "cyclic").as_posix()
+        files[rel] = sha256_file(cdir / rel)
+    m = {k: v for k, v in parent.items() if k not in ("files", "path", "cyclic")}
+    m.update({
+        "name": f"{parent['name']}_cyclic", "parent": parent["name"],
+        "picture": "cyclic", "cyclic": meta,
+        "stft": {"tile_rows": int(meta.get("rows", 0)),
+                 "note": "not a spectrogram: the cyclic picture (see cyclic)"},
+        "tiles": (f"cyclic pictures of {len(cyc_files)} of {ns} scenes, "
+                  f"{n_boxes} boxes" + (f"; scene {missing[0][0]} failed: "
+                                        f"{missing[0][1]}" if missing else "")),
+        "arrays": {"spec": "(N, rows, 2·alpha_cols) float16 dB above the tile's "
+                           "median cyclic level; non-conjugate | conjugate",
+                   "boxes": "(M, 6) float32 [tile, row0, col0, row1, col1, family]",
+                   "box_class": "(M,) int32 index into classes (-1: not listed)"},
+        "notes": list(parent.get("notes") or []) + [
+            "boxes are drawn from each signal's KNOWN symbol rate (non-conjugate) "
+            "and, for conjugate classes, twice its carrier offset; signals with "
+            "no clock (analog FM, tones) draw no box",
+            meta.get("time_note", "")],
+        "files": dict(sorted(files.items())),
+    })
+    mp = cdir / MANIFEST
+    tmp = mp.with_name(MANIFEST + ".tmp")
+    tmp.write_text(json.dumps(m, indent=2, default=_sigmf._json_default),
+                   encoding="utf-8")
+    tmp.replace(mp)
+    try:
+        rf.record(mp, "dataset-manifest", f"dataset {m['name']}")
+    except Exception:                                           # noqa: BLE001
+        pass
+    out = dict(m)
+    out["path"] = str(cdir)
+    return out
 
 
 # ---------------------------------------------------------------------------

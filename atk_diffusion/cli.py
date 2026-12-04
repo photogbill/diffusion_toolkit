@@ -86,6 +86,8 @@ TRAIN_KINDS = {
     "genclass":    "generative classification (research)",
     "beacon":      "the beacon co-designed with its detector (research)",
     "anomaly":     "the flow-anomaly model (research, CyberWolf)",
+    "proposer_cyclic": "the cyclic finder (the 2D proposer's FCOS on the cyclic picture) from a wideband dataset built with --cyclic",
+    "fuser":       "the fuser: one calibrated score from the energy, cyclic and learned finders",
 }
 
 
@@ -762,8 +764,13 @@ def cmd_synth_wideband(ctx) -> dict:
                          scene_seconds=a.seconds, splits=_splits(a.splits),
                          classes=_words(a.classes) if a.classes else None,
                          compute_tiles=not a.no_tiles, progress=ctx.progress,
-                         overwrite=bool(a.overwrite))
+                         overwrite=bool(a.overwrite), cyclic=bool(a.cyclic),
+                         cyclic_geometry={"rows": int(a.cyclic_rows)})
     _dataset_lines(ctx, m)
+    if m.get("cyclic"):
+        ctx.say(f"cyclic picture: {m['cyclic'].get('tiles')} — {m['cyclic'].get('path')}")
+    elif a.cyclic:
+        ctx.say(f"cyclic picture: {m.get('cyclic_picture', 'not written')}")
     return m
 
 
@@ -898,6 +905,31 @@ def _train_proposer(ctx, rf, pid):
                          overwrite=bool(a.overwrite), resume_from=a.resume,
                          progress=ctx.progress)
     return _saved_model(ctx, d, "the 2D proposer")
+
+
+def _train_proposer_cyclic(ctx, rf, pid):
+    from atk_diffusion.learn import proposer_cyclic
+    a = ctx.a
+    d = proposer_cyclic.train(rf, pid, _dataset_dir(rf, pid, a.dataset), a.name,
+                              int(a.epochs), batch_size=int(a.batch_size),
+                              lr=float(a.lr or 1e-3), width=int(a.width),
+                              device=a.device, seed=int(a.seed), threads=a.threads,
+                              max_tiles=a.max_tiles, amp=not a.no_amp,
+                              overwrite=bool(a.overwrite), resume_from=a.resume,
+                              progress=ctx.progress)
+    return _saved_model(ctx, d, "the cyclic finder")
+
+
+def _train_fuser(ctx, rf, pid):
+    from atk_diffusion.detect import fuse
+    a = ctx.a
+    d = fuse.train(rf, pid, _dataset_dir(rf, pid, a.dataset), a.name,
+                   waterfall=_model_dir(rf, pid, a.waterfall) if a.waterfall else None,
+                   cyclic_model=_model_dir(rf, pid, a.cyclic_model) if a.cyclic_model else None,
+                   run_cyclic=not a.no_cyclic, max_scenes=a.max_scenes,
+                   seed=int(a.seed), overwrite=bool(a.overwrite),
+                   progress=ctx.progress)
+    return _saved_model(ctx, d, "the fuser")
 
 
 def _train_classifier(ctx, rf, pid):
@@ -1228,7 +1260,8 @@ _TRAINERS = {"proposer": _train_proposer, "classifier": _train_classifier,
              "fingerprint": _train_fingerprint, "radiomap": _train_radiomap,
              "position": _train_position, "vitals": _train_vitals,
              "genclass": _train_genclass, "beacon": _train_beacon,
-             "anomaly": _train_anomaly}
+             "anomaly": _train_anomaly,
+             "proposer_cyclic": _train_proposer_cyclic, "fuser": _train_fuser}
 #: kinds that are not per receiver profile (no --profile needed)
 _NO_PROFILE = ("radiomap", "position", "vitals", "anomaly")
 
@@ -1236,7 +1269,7 @@ _NO_PROFILE = ("radiomap", "position", "vitals", "anomaly")
 def cmd_train(ctx) -> dict:
     a = ctx.a
     kind = a.kind
-    no_torch = kind == "calibrate" or (kind == "anomaly" and a.model == "pca")
+    no_torch = kind in ("calibrate", "fuser") or (kind == "anomaly" and a.model == "pca")
     if not no_torch:
         _need_torch(f"training the {kind}")
     pid = None
@@ -1552,6 +1585,20 @@ def _exp_weak_burst(ctx, rf):
               rows=int(a.rows), bins=int(a.bins), seed=int(a.seed),
               progress=ctx.progress)
     return r, W.report_lines(r)
+
+
+def _exp_cyclic_snr(ctx, rf):
+    from atk_diffusion.experiments import cyclic_snr as CS
+    a = ctx.a
+    pid = _profile_id(a.profile)
+    md = lambda v: _model_dir(rf, pid, v) if v else None     # noqa: E731
+    r = CS.run(rf, pid, classes=tuple(_words(a.classes)),
+               snrs_db=tuple(_floats(a.snrs, "--snrs")), trials=int(a.trials),
+               noise_trials=int(a.noise_trials), pfa=float(a.pfa),
+               waterfall=md(a.waterfall), cyclic_model=md(a.cyclic_model),
+               fuser=md(a.fuser), window_seconds=a.seconds, seed=int(a.seed),
+               progress=ctx.progress)
+    return r, CS.report_lines(r)
 
 
 def _exp_augment(ctx, rf):
@@ -1872,6 +1919,9 @@ EXPERIMENTS = {
     "weak-burst": (_exp_weak_burst, "B3", "experiments.weak_burst.run",
                    "runs here on synthetic noise; your terminated capture "
                    "(--noise-capture) and a trained denoiser (GPU) for the real number"),
+    "cyclic-snr": (_exp_cyclic_snr, "P5", "experiments.cyclic_snr.run",
+                   "runs here on synthetic noise; a trained cyclic finder and fuser "
+                   "for their curves; your own profile for the real numbers"),
     "augment":    (_exp_augment, "B4", "experiments.augment_eval.run",
                    "trains a small TFD-lite on stand-ins; GPU for real sizes"),
     "detector":   (_exp_detector, "B1/B2", "experiments.detector_eval.evaluate_detector",
@@ -2777,6 +2827,28 @@ def _add_train_parsers(sub, common) -> None:
     p.add_argument("--overwrite", action="store_true")
     dev(p)
 
+    p = kind("proposer_cyclic")
+    p.add_argument("--dataset", required=True,
+                   help="a wideband dataset built with --cyclic (its cyclic view is used)")
+    p.add_argument("--epochs", type=int, default=24)
+    p.add_argument("--batch-size", type=int, default=8)
+    p.add_argument("--lr", type=float, default=None)
+    p.add_argument("--width", type=int, default=16, help="backbone width")
+    p.add_argument("--max-tiles", type=int, default=None, help="cap the training tiles")
+    p.add_argument("--resume", default=None, help="a checkpoint to resume from")
+    p.add_argument("--no-amp", action="store_true", help="no mixed precision on the GPU")
+    p.add_argument("--overwrite", action="store_true")
+    dev(p)
+
+    p = kind("fuser")
+    p.add_argument("--dataset", required=True, help="a wideband dataset (its scenes are run)")
+    p.add_argument("--waterfall", default=None, help="a trained 2D proposer (optional)")
+    p.add_argument("--cyclic-model", default=None, help="a trained cyclic finder (optional)")
+    p.add_argument("--no-cyclic", action="store_true",
+                   help="leave the non-learned cyclic proposer out")
+    p.add_argument("--max-scenes", type=int, default=None, help="cap the scenes per split")
+    p.add_argument("--overwrite", action="store_true")
+
     p = kind("classifier")
     p.add_argument("--dataset", required=True, help="a narrowband dataset (name or folder)")
     p.add_argument("--epochs", type=int, default=30)
@@ -2938,6 +3010,17 @@ def _add_experiment_parsers(sub, common) -> None:
     p.add_argument("--denoiser", default=None, help="a trained B3 denoiser")
     p.add_argument("--rows", type=int, default=64)
     p.add_argument("--bins", type=int, default=128)
+
+    p = exp("cyclic-snr", "rtlsdr_2400000_cu8")
+    p.add_argument("--classes", default="dmr,p25,pocsag,ref_bpsk,ref_qpsk")
+    p.add_argument("--snrs", default="-15,-12,-9,-6,-3,0,3", help="in-band SNRs, dB")
+    p.add_argument("--trials", type=int, default=10)
+    p.add_argument("--noise-trials", type=int, default=40)
+    p.add_argument("--pfa", type=float, default=0.05, help="window false-alarm rate")
+    p.add_argument("--waterfall", default=None, help="a trained 2D proposer")
+    p.add_argument("--cyclic-model", default=None, help="a trained cyclic finder")
+    p.add_argument("--fuser", default=None, help="a trained fuser")
+    p.add_argument("--seconds", type=float, default=None, help="window length (default: a tile)")
 
     p = exp("augment", "rtlsdr_2400000_cu8")
     p.add_argument("--augmenter", default=None, help="a trained augmenter (else one is trained)")
@@ -3156,6 +3239,10 @@ def build_parser() -> argparse.ArgumentParser:
     v.add_argument("--generator", default="native", choices=("native", "torchsig"))
     v.add_argument("--splits", default="0.8,0.1,0.1")
     v.add_argument("--no-tiles", action="store_true")
+    v.add_argument("--cyclic", action="store_true",
+                   help="also write the cyclic picture of every tile (for the cyclic finder)")
+    v.add_argument("--cyclic-rows", type=int, default=16,
+                   help="time rows of each cyclic picture (fewer rows: finer α)")
     v.add_argument("--seed", type=int, default=0)
     v.add_argument("--overwrite", action="store_true")
     v = s.add_parser("cabled", parents=[common],

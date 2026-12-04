@@ -31,6 +31,8 @@ CARD_FILE = "card.json"
 #: kind -> (what it is, the tier of what it outputs, whether it is per-profile)
 KINDS = {
     "proposer2d":    ("the 2D AI proposer (boxes on the spectrogram)", "proposed", True),
+    "proposer_cyclic": ("the cyclic finder (boxes on the cyclic picture, time × α)", "proposed", True),
+    "fuser":         ("the fuser (one calibrated score from every finder)", "proposed", True),
     "classifier1d":  ("the 1D classifier (IQ + SCF -> class, embedding)", "proposed", True),
     "ssl_backbone":  ("a self-supervised backbone", "measured", True),
     "denoiser":      ("the diffusion denoiser (plan B3)", "invented", True),

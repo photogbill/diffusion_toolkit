@@ -532,7 +532,7 @@ def train(rf, profile: str, dataset_dir, out_name: str, epochs: int = 24, *,
           detections_per_img: int = 100, latency_repeats: int = 20,
           latency_threads: int | None = None, amp: bool = True,
           num_workers: int = 0, overwrite: bool = False,
-          resume_from=None, progress=None) -> Path:
+          resume_from=None, progress=None, kind: str = KIND) -> Path:
     """Train the 2D proposer on a wideband dataset of `profile`, export it to
     ONNX, verify the export, measure it, and save it with its card.
 
@@ -551,7 +551,7 @@ def train(rf, profile: str, dataset_dir, out_name: str, epochs: int = 24, *,
     dev, dev_words = K.pick_device(device)
     manifest = K.open_dataset(dataset_dir, profile, "wideband", rf=rf)
     model_dir = K.new_model_dir(rf, profile, out_name, overwrite=overwrite)
-    run = K.Run.start(rf, profile, f"{KIND}_{out_name}",
+    run = K.Run.start(rf, profile, f"{kind}_{out_name}",
                       {"dataset": str(dataset_dir), "epochs": epochs,
                        "batch_size": batch_size, "lr": lr, "width": width,
                        "fpn_channels": fpn_channels, "head_convs": head_convs,
@@ -637,7 +637,7 @@ def train(rf, profile: str, dataset_dir, out_name: str, epochs: int = 24, *,
                  extra_notes=notes, eval_split=split, seed=seed,
                  latency_repeats=latency_repeats,
                  latency_threads=latency_threads, trained_on=dev_words,
-                 name=out_name)
+                 name=out_name, kind=kind)
     return model_dir
 
 
@@ -657,7 +657,8 @@ def save_trained(rf, profile: str, model, model_dir, *, dataset_dir,
                  train_summary: dict, counts, datasets: list,
                  extra_notes=(), eval_split: str | None = None, seed: int = 0,
                  latency_repeats: int = 20, latency_threads: int | None = None,
-                 trained_on: str = "", name: str | None = None) -> Path:
+                 trained_on: str = "", name: str | None = None,
+                 kind: str = KIND) -> Path:
     """Export a trained proposer to ONNX, verify the graph against PyTorch,
     measure its CPU latency and its held-out scores THROUGH the ONNX, fit its
     calibration on `val`, and save it with its card. Shared by `train()`,
@@ -706,9 +707,11 @@ def save_trained(rf, profile: str, model, model_dir, *, dataset_dir,
             "Bill's 14-core CPU")
     counts = np.asarray(counts)
     card = _cards.new_card(
-        name, KIND, profile,
+        name, kind, profile,
         input={"tile": {"shape": [1, 1, rows, bins], "rows": rows, "bins": bins},
                "stft": stft,
+               **({"picture": manifest["cyclic"]} if manifest.get("cyclic")
+                  else {}),
                # the HOST normalises nothing (detect.onnx_models reads this);
                # the graph's own clip and mean/std are recorded beside it
                "normalize": "none", "graph_normalize": norm.to_json(),
@@ -746,7 +749,7 @@ def save_trained(rf, profile: str, model, model_dir, *, dataset_dir,
     # -- held-out numbers, through the ONNX that ships ----------------------
     preds = gts = None
     if eval_ds is not None and len(eval_ds):
-        runner = X.OnnxRunner(model_dir, KIND, for_profile=profile, threads=1)
+        runner = X.OnnxRunner(model_dir, kind, for_profile=profile, threads=1)
         gts, _s, _n = K.proposer_truth(eval_ds.tiles, manifest, policy)
         preds = X.run_proposer(runner, eval_ds.tiles)
         sc = score(preds, gts, policy.families)
@@ -773,7 +776,7 @@ def save_trained(rf, profile: str, model, model_dir, *, dataset_dir,
     if K.split_files(dataset_dir, "val", "wideband"):
         from atk_diffusion.learn import calibrate as _cal
         card = _cal.calibrate_proposer(rf, profile, model_dir, dataset_dir,
-                                       split="val", threads=1)
+                                       split="val", threads=1, kind=kind)
         thr = (card.calibration.get("operating_threshold") or {}).get("threshold")
         if thr is not None and preds is not None:
             op = K.operating_point(preds, gts, float(thr))

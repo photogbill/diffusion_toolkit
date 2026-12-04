@@ -205,6 +205,10 @@ class WidebandTiles(Dataset):
         self.rng = np.random.default_rng(seed)
         self._fam = K.family_map(self.manifest, self.policy.families)
         self._neg = K.negative_classes(self.manifest)
+        # a cyclic picture (Model Training plan P5) is non-conjugate | conjugate
+        # side by side on two different α axes: flipping it across would swap
+        # the two halves, so only the time flip applies
+        self.flip_bins = self.manifest.get("picture") != "cyclic"
 
     @property
     def shape(self):
@@ -231,7 +235,7 @@ class WidebandTiles(Dataset):
                 x = x[::-1]
                 b = b.copy()
                 b[:, [0, 2]] = rows - b[:, [2, 0]]
-            if self.rng.random() < 0.5:                 # spectral inversion
+            if self.flip_bins and self.rng.random() < 0.5:   # spectral inversion
                 x = x[:, ::-1]
                 b = b.copy()
                 b[:, [1, 3]] = bins - b[:, [3, 1]]
