@@ -381,13 +381,11 @@ class CyclicAccumulator:
                             np.zeros((self.C, P)), 1.0, 0.0, 0, 0.0, 0.0, 0.0,
                             self.mode, tuple(self.stats.lags),
                             [[] for _ in range(self.C)])
-        mean = self._S / self._W                                # [C,P,L,n]
-        best = np.argmax(mean, axis=2)
-        prof = np.take_along_axis(mean, best[:, :, None, :], axis=2)[:, :, 0]
+        prof, best, lag0_all = self._reduced()
         sig = _sig.family(_sig.from_known_floor(
             prof, K / getattr(self.stats, "var_cell", 1.0)), L)
         sig = np.where(self.stats.valid[None, None, :], sig, 0.0)
-        lag0 = mean[:, :, 0, :][..., self.stats.valid]
+        lag0 = lag0_all[..., self.stats.valid]
         med = np.median(lag0, axis=-1, keepdims=True)
         spread = 1.4826 * np.median(np.abs(lag0 - med), axis=-1)
         st = AccState(
@@ -412,6 +410,15 @@ class CyclicAccumulator:
         if self.stats.P == 2:
             t += int(np.count_nonzero(v))
         return max(1, t)
+
+    def _reduced(self) -> tuple:
+        """(best-lag mean [C,P,n], best-lag index [C,P,n], lag-0 mean
+        [C,P,n]) — computed here from the host sums; the card's accumulator
+        (`cyclo.gpu.CardAccumulator`) reads the same three from VRAM."""
+        mean = self._S / self._W                                # [C,P,L,n]
+        best = np.argmax(mean, axis=2)
+        prof = np.take_along_axis(mean, best[:, :, None, :], axis=2)[:, :, 0]
+        return prof, best, mean[:, :, 0, :]
 
     def threshold(self) -> float:
         """The per-α significance that keeps the channel's false-alarm rate
