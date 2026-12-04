@@ -51,7 +51,7 @@ from atk_diffusion.detect import significance as _sig
 log = logging.getLogger(__name__)
 
 FORMATS = {"cu8": (np.uint8, 2), "ci8": (np.int8, 2), "ci16": (np.int16, 4),
-           "cf32": (np.float32, 8)}
+           "cf32": (np.float32, 8), "cf32x2": (np.float32, 16)}
 
 MAX_ROWS = 600
 
@@ -78,6 +78,8 @@ class DwellSpec:
     carrier_hz: float = 600.0
     seed: int = 1
     speed: float = 0.0                    # 0 = as fast as it computes
+    pair: bool = False                    # a second, coherent receiver (M6): cf32x2 input
+    pair_common: float = 0.0              # scripted pair: fraction of common noise
     meta: dict = field(default_factory=dict)
 
     @classmethod
@@ -89,6 +91,9 @@ class DwellSpec:
 
 def decode(raw: bytes, fmt: str) -> np.ndarray:
     """Raw interleaved IQ bytes → complex64 in ±1."""
+    if fmt == "cf32x2":
+        z = np.frombuffer(raw[: len(raw) - len(raw) % 16], dtype=np.complex64)
+        return z.reshape(-1, 2).T.copy()                # [2, n]: receiver A, receiver B
     dt, _ = FORMATS[fmt]
     a = np.frombuffer(raw, dtype=dt)
     a = a[: a.size - (a.size % 2)].astype(np.float32)
@@ -160,6 +165,13 @@ class Dwell:
         self.rec_bytes = 0
         self.rec_note = ""
         self.started = time.time()
+        self.xc = None
+        self.rows_xcorr: list = []
+        if spec.pair:
+            from atk_diffusion.detect.xcorr import CrossAccumulator
+            self.xc = CrossAccumulator(self.fs_c, self.nfft)
+            self.chz_b = (StreamChannelizer(fs, 0.5 * bw, bw, probe_decimation(fs, bw), usable=0.5)
+                          if self.chz is not None else None)
         if spec.record:
             self._open_recording(rf)
         log.info("dwell: %.6f MHz, %.1f kHz, channel rate %.0f S/s, segment %d",
@@ -209,12 +221,24 @@ class Dwell:
     # -- feeding ---------------------------------------------------------------
     def feed(self, x: np.ndarray) -> None:
         x = np.asarray(x, np.complex64)
+        if x.ndim == 2:                                   # a coherent pair (M6)
+            xb = x[1]
+            x = x[0]
+            if self.xc is not None:
+                yb = self.chz_b.push(xb)[self.ci] if self.chz_b is not None else xb
+                self._pair_b = np.concatenate([getattr(self, "_pair_b", np.zeros(0, np.complex64)),
+                                               yb])
         self.t_in += x.size / float(self.spec.input_fs)
         if self.chz is not None:
             Y = self.chz.push(x)
             y = Y[self.ci] if Y.shape[1] else np.zeros(0, np.complex64)
         else:
             y = x
+        if y.size and self.xc is not None:
+            pb = getattr(self, "_pair_b", np.zeros(0, np.complex64))
+            m = min(y.size, pb.size)
+            self.xc.push(y[:m], pb[:m])
+            self._pair_b = pb[m:]
         if y.size:
             self.acc.push(y)
             self._record(y)
@@ -238,8 +262,10 @@ class Dwell:
         self._energy_acc[:] = 0
         self._energy_n = 0
         self.rows_energy.append(e.astype(np.float32))
+        if self.xc is not None:
+            self.rows_xcorr.append(self.xc.significance().astype(np.float32))
         self.row_t.append(self.t_in)
-        for lst in (self.rows_cyc, self.rows_energy, self.row_t):
+        for lst in (self.rows_cyc, self.rows_energy, self.row_t, self.rows_xcorr):
             del lst[:-MAX_ROWS]
         self.write_state()
 
@@ -253,6 +279,15 @@ class Dwell:
             d["words"] = feature_words(d)
             feats.append(d)
         words = st.words()
+        xc = {}
+        if self.xc is not None and self.xc.k >= 2:
+            sg = self.xc.significance()
+            xc = {"frames": self.xc.k, "best_significance": float(sg.max()),
+                  "best_hz": float(self.xc.freqs()[int(np.argmax(sg))]),
+                  "words": (f"the two receivers agree most at {self.xc.freqs()[int(np.argmax(sg))]:+,.0f} Hz "
+                            f"(coherence significance {sg.max():.1f} over {self.xc.k} frames); "
+                            "noise both antennas hear does not average away — that is the limit")}
+            words += " " + xc["words"]
         if self.rec_note:
             words += " " + self.rec_note
         return {"t_s": self.t_in, "integrated_s": st.seconds, "segments": st.segments,
@@ -264,7 +299,7 @@ class Dwell:
                 "center_hz": self.spec.center_hz, "bandwidth_hz": self.spec.bandwidth_hz,
                 "engine": "CPU (numpy) — one channel needs no card",
                 "recording": str(getattr(self, "rec_path", "")) if self.spec.record else "",
-                "recorded_bytes": self.rec_bytes, "words": words,
+                "recorded_bytes": self.rec_bytes, "words": words, "xcorr": xc,
                 "colour": _sig.METHOD_COLOURS["accumulated"]}
 
     def write_state(self) -> None:
@@ -276,6 +311,7 @@ class Dwell:
             np.savez(fh, cyclic=np.asarray(self.rows_cyc, np.float32),
                      energy=np.asarray(self.rows_energy, np.float32),
                      t=np.asarray(self.row_t), alpha_nc=ax["nc"], alpha_c=ax["c"],
+                     xcorr=np.asarray(self.rows_xcorr, np.float32),
                      energy_f=(np.arange(self.nfft) - self.nfft // 2) * self.fs_c / self.nfft)
         os.replace(tmp, self.out / "dwell_rows.npz")
 
@@ -328,6 +364,14 @@ def scripted_blocks(spec: DwellSpec, block_s: float = 0.25):
         sig = amp * s * np.exp(2j * np.pi * spec.carrier_hz * tt)
         z = (rng.standard_normal(n) + 1j * rng.standard_normal(n)) / math.sqrt(2)
         t0 += n
+        if spec.pair:                                     # two coherent receivers
+            rho = float(spec.pair_common)
+            zb = (rng.standard_normal(n) + 1j * rng.standard_normal(n)) / math.sqrt(2)
+            za = (rng.standard_normal(n) + 1j * rng.standard_normal(n)) / math.sqrt(2)
+            a = sig + math.sqrt(rho) * z + math.sqrt(1 - rho) * za
+            b = sig + math.sqrt(rho) * z + math.sqrt(1 - rho) * zb
+            yield np.stack([a, b]).astype(np.complex64)
+            continue
         yield (sig + z).astype(np.complex64)
 
 

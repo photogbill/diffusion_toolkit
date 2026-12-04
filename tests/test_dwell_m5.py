@@ -61,3 +61,15 @@ def test_candidate_classes_for_4800():
     names = D.candidate_classes(4_800.0, False)
     assert {"p25", "dmr"} <= set(names), names
     assert D.candidate_classes(1_200.0, True) == []
+
+
+def test_scripted_pair_dwell_keeps_the_cross_spectrum(tmp_path):
+    spec = D.DwellSpec(profile="x", center_hz=1e8, input_fs=48_000.0, duration_s=12.0,
+                       source="scripted", snr_db=-10.0, out_dir=str(tmp_path), record=False,
+                       row_s=4.0, pair=True)
+    res = D.run(spec)
+    rows = np.load(tmp_path / "dwell_rows.npz")
+    assert rows["xcorr"].shape[1] == 256 and res["xcorr"]["best_significance"] > 10
+    z = np.array([[1 + 1j, 2 + 0j], [3 - 1j, 4 + 4j]], np.complex64)   # a0 b0, a1 b1
+    out = D.decode(z.tobytes(), "cf32x2")
+    assert out.shape == (2, 2) and out[1, 1] == 4 + 4j
