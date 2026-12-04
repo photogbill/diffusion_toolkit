@@ -505,3 +505,34 @@ def write_referee(path) -> Path:
     np.savez_compressed(path, **referee_data())
     log.info("cyclic referee written: %s", path)
     return path
+
+
+# ---------------------------------------------------------------------------
+# The FAM referee's pinned outputs (atk_gpu/tests/data/fam_referee.npz, ABI 5)
+# ---------------------------------------------------------------------------
+def fam_referee_data(n: int = 6000, fs: float = 48_000.0, np_: int = 32, hop: int = 8,
+                     seed: int = 41) -> dict:
+    """A BPSK (2.4 kBd, a 3 kHz carrier) in noise, and the numpy FAM surface
+    of it the card must reproduce: |S| non-conjugate, and the conjugate
+    coherence — atk_diffusion.cyclo.scf.fam with the window it uses."""
+    from atk_diffusion.cyclo import scf as _scf
+    rng = np.random.default_rng(seed)
+    sps = int(round(fs / 2_400.0))
+    sym = rng.choice([-1.0, 1.0], n // sps + 2)
+    s = np.repeat(sym, sps)[:n] * np.exp(2j * np.pi * 3_000.0 * np.arange(n) / fs)
+    x = (0.7 * s + (rng.standard_normal(n) + 1j * rng.standard_normal(n)) / np.sqrt(2)).astype(np.complex64)
+    out = {"x": x, "fs": fs, "np": np_, "hop": hop, "window": _scf.window("hamming", np_).astype(np.float32)}
+    for key, conj, norm in (("plain", False, False), ("conj_norm", True, True)):
+        sf = _scf.fam(x, fs, channel_fft=np_, hop=hop, conj=conj, normalized=norm)
+        out[key] = sf.magnitude.astype(np.float64)
+        out["p"] = int(sf.extra["p"])
+        out["a_max"] = float(fs)
+    return out
+
+
+def write_fam_referee(path) -> Path:
+    d = fam_referee_data()
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(p, **{k: np.asarray(v) for k, v in d.items()})
+    return p

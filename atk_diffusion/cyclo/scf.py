@@ -83,9 +83,12 @@ it is (`ScfSurface.valid` and `resolution_note` say when that bites).
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 
 import numpy as np
+
+log = logging.getLogger(__name__)
 
 #: Refuse an SSCA above this many complex strip points (≈ 256 MB at 16
 #: bytes each). Lower than the bench's 64 M because the toolkit shares the
@@ -292,17 +295,58 @@ def _fam_pairs(x: np.ndarray, fs: float, np_: int, hop: int, win_kind: str,
         yield k1, f, alpha, mag, chan_power
 
 
+#: below this many correlation points numpy is quick enough that the card's
+#: set-up (plans, upload) is not worth it
+FAM_CARD_MIN_POINTS = 2e7
+
+
+def _fam_card(x, fs, np_, hop_, p, win, conj, normalized, a_max, n_a, n_f, engine):
+    """The same surface from atk_gpu's FAM kernel (ABI 5, §32), or None —
+    when the card is not there, the RF tier says the Cognitive Core has it,
+    or anything goes wrong (logged; numpy then runs)."""
+    try:
+        from atk_diffusion.cyclo import gpu as _gpu
+        _gpu._load()
+        from atk_gpu import fam as _gfam                   # noqa: PLC0415
+        ok, why = _gfam.available_fam()
+        if not ok:
+            log.debug("FAM stays on the CPU: %s", why)
+            return None
+        tier = _gpu.read_tier()["tier"]
+        if tier == "cpu" and engine != "gpu":
+            return None
+        budget = _gpu.tier_budget_mb(tier if tier != "cpu" else "floor")
+        need = _gfam.bytes_needed(np_, hop_, p, n_a, n_f) / 1048576
+        if need > budget:
+            log.info("FAM on the card would need %.0f MB, the %s tier allows %.0f", need, tier, budget)
+            return None
+        h = _gfam.Fam(np_, hop_, p, win, n_a, n_f, _gpu._ctx(budget))
+        try:
+            return h.run(x, fs, conj=conj, normalized=normalized, a_max=a_max).astype(np.float64)
+        finally:
+            h.close()
+    except Exception:                                       # noqa: BLE001
+        log.warning("FAM on the card failed — numpy runs", exc_info=True)
+        return None
+
+
 def fam(x, fs: float, channel_fft: int = 64, hop: int | None = None,
         win: str = "hamming", conj: bool = False,
         alpha_max: float | None = None, normalized: bool = False,
-        max_blocks: int = 8192, n_alpha: int | None = None) -> ScfSurface:
+        max_blocks: int = 8192, n_alpha: int | None = None,
+        engine: str = "auto") -> ScfSurface:
     """The blind surface S(f, α) by FAM. See `fam_cost` before calling it on
     a long record. `normalized=True` returns the spectral COHERENCE (0..1,
     gain-free); False returns |S|.
 
     Resolution: Δf = fs/Np from the channelizer, Δα = fs/(hop·P) from the
     record; the α grid is at the natural Δα unless that would exceed 4096
-    rows, in which case rows are max-pooled (a line keeps its height)."""
+    rows, in which case rows are max-pooled (a line keeps its height).
+
+    engine: "auto" — atk_gpu's FAM kernel (ABI 5) for a surface of
+    FAM_CARD_MIN_POINTS or more when the card answers and the RF tier
+    allows; "gpu" — the card whenever it answers; "cpu" — numpy. The card
+    gives numpy's surface to 1e-4 (its referee)."""
     x = _as_complex(x)
     fs = float(fs)
     pl = fam_plan(x.size, fs, channel_fft, hop, max_blocks)
@@ -317,6 +361,19 @@ def fam(x, fs: float, channel_fft: int = 64, hop: int | None = None,
     n_a = int(n_alpha or min(4096, max(64, int(np.ceil(2 * a_max
                                                          / pl["dalpha_hz"])))))
     n_f = np_
+    card = None
+    if engine == "gpu" or (engine == "auto" and pl["points"] >= FAM_CARD_MIN_POINTS):
+        card = _fam_card(x, fs, np_, hop_, p, window(win, np_).astype(np.float32), conj,
+                         normalized, a_max, n_a, n_f, engine)
+    if card is not None:
+        return ScfSurface(
+            alphas=_centres(-a_max, a_max, n_a), freqs=_centres(-fs / 2, fs / 2, n_f),
+            magnitude=card, conj=bool(conj), method=method + " — on the card (atk_gpu)",
+            df_hz=pl["df_hz"], dalpha_hz=pl["dalpha_hz"], normalized=bool(normalized),
+            note=(f"Np={np_} channels, hop={hop_}, P={p} blocks "
+                  f"({pl['seconds_used']:.3f} s) — {pl['points']:,.0f} "
+                  "correlation points, on the card"),
+            extra={"np": np_, "hop": hop_, "p": p, "window": win, "engine": "gpu"})
     out = np.zeros((n_a, n_f))
     flat = out.reshape(-1)
     for k1, f, alpha, mag, cp in _fam_pairs(x, fs, np_, hop_, win, conj,
