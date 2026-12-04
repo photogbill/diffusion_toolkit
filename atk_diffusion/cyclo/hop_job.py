@@ -43,6 +43,8 @@ from pathlib import Path
 
 import numpy as np
 
+from atk_diffusion.cyclo import pfb as _pfb
+
 from atk_diffusion.cyclo import accumulate as _acc
 from atk_diffusion.cyclo import hops as _hops
 from atk_diffusion.detect import significance as _sig
@@ -222,28 +224,92 @@ def read_stdin(spec: HopSpec, should_stop=None, stdin=None, progress=None) -> np
 # ---------------------------------------------------------------------------
 # The pictures
 # ---------------------------------------------------------------------------
+#: the CPU waterfall averages at most this many frames a row (spread evenly);
+#: the card's averages every frame (100 % of the signal)
+CPU_FRAMES_PER_ROW = 32
+
+
+def _rows_card(x, fs, nfft, step, T, win):
+    """[T, nfft] mean |X|² rows from atk_gpu's display chain (every frame of
+    each row, avg detector), or None."""
+    try:
+        from atk_diffusion.cyclo import gpu as _gpu
+        _gpu._load()
+        import atk_gpu                                       # noqa: PLC0415
+        ok, why = atk_gpu.available()
+        if not ok:
+            log.info("hop waterfall stays on the CPU: %s", why)
+            return None
+        if _gpu.read_tier()["tier"] == "cpu":
+            log.info("hop waterfall stays on the CPU: the RF tier is cpu (the Cognitive Core has the card)")
+            return None
+        d = atk_gpu.Display(fs, nfft, nfft, win, "avg", "cf32", max_block=max(nfft, min(step, 1 << 22)),
+                            max_cols=nfft, ctx=_gpu._ctx(_gpu.tier_budget_mb("floor")))
+    except Exception:                                       # noqa: BLE001
+        log.warning("the hop waterfall would not open on the card — the CPU runs", exc_info=True)
+        return None
+    try:
+        d.set_avg(1.0)
+        rows = np.empty((T, nfft), np.float32)
+        for i in range(T):
+            d.push(np.ascontiguousarray(x[i * step:(i + 1) * step], np.complex64))
+            r = d.row(cols=nfft, want=(), full=True)
+            if r is None:
+                return None
+            rows[i] = 10.0 ** (r["full"].astype(np.float64) / 10.0)
+        return rows
+    except Exception:                                       # noqa: BLE001
+        log.warning("the hop waterfall failed on the card — the CPU runs", exc_info=True)
+        return None
+    finally:
+        d.close()
+
+
 def energy_rows(x: np.ndarray, fs: float, center_hz: float, nfft: int = 1024,
-                row_s: float = 0.01, max_rows: int = 2000) -> dict:
+                row_s: float = 0.01, max_rows: int = 2000, engine: str = "auto") -> dict:
     """The span's waterfall the hops are drawn on: [T, F] dB over each bin's
-    median, fftshifted; t (s), f (Hz, absolute)."""
+    median, fftshifted; t (s, each row's centre), f (Hz, absolute).
+
+    Each row AVERAGES the frames inside it. The first build took one frame a
+    row — at 2.4 MS/s that saw 4 % of a 10 ms row, at an X410's 491.52 MS/s
+    0.02 %, blind to most hops. On the card (atk_gpu's display chain) every
+    frame counts; on the CPU at most CPU_FRAMES_PER_ROW, spread evenly, and
+    `coverage` says what share of the signal the rows saw."""
+    x = np.asarray(x, np.complex64).ravel()
+    empty = {"energy": np.zeros((0, nfft), np.float32), "t": np.zeros(0), "f": np.zeros(nfft),
+             "coverage": 0.0, "engine": ""}
+    if x.size < nfft:
+        return empty
     step = max(nfft, int(round(row_s * fs)))
-    T = max(1, min(max_rows, (x.size - nfft) // step + 1)) if x.size >= nfft else 0
-    if T == 0:
-        return {"energy": np.zeros((0, nfft), np.float32), "t": np.zeros(0), "f": np.zeros(nfft)}
-    step = max(nfft, (x.size - nfft) // max(1, T - 1)) if T > 1 else step
+    T = min(max_rows, x.size // step)
+    if T < 1:
+        T, step = 1, x.size
+    if T == max_rows:
+        step = x.size // T
+    step = max(nfft, (step // nfft) * nfft)                   # whole frames: rows never share one
+    T = min(T, x.size // step)
+    frames = step // nfft
     win = np.hanning(nfft).astype(np.float32)
-    rows = np.empty((T, nfft), np.float32)
-    for i in range(T):
-        seg = x[i * step:i * step + nfft]
-        if seg.size < nfft:
-            rows = rows[:i]
-            break
-        rows[i] = np.abs(np.fft.fftshift(np.fft.fft(seg * win))) ** 2
+    rows = None
+    if engine == "gpu" or (engine == "auto" and fs >= _pfb.CARD_MIN_RATE):
+        rows = _rows_card(x, fs, nfft, step, T, win)
+    if rows is not None:
+        eng, cov = "gpu", T * step / x.size
+    else:
+        use = min(frames, CPU_FRAMES_PER_ROW)
+        pick = (np.arange(use) * frames) // use
+        rows = np.empty((T, nfft), np.float32)
+        for i in range(T):
+            seg = x[i * step:(i + 1) * step].reshape(frames, nfft)[pick]
+            rows[i] = np.fft.fftshift(np.mean(np.abs(np.fft.fft(seg * win, axis=1)) ** 2, axis=0))
+        eng, cov = "cpu", T * use * nfft / x.size
     med = np.median(rows, axis=0, keepdims=True)
     db = 10 * np.log10(np.maximum(rows / np.maximum(med, 1e-30), 1e-6))
-    t = (np.arange(db.shape[0]) * step + nfft / 2) / fs
+    t = (np.arange(T) * step + step / 2) / fs
     f = center_hz + np.fft.fftshift(np.fft.fftfreq(nfft, 1.0 / fs))
-    return {"energy": db.astype(np.float32), "t": t, "f": f}
+    log.info("hop waterfall: %d rows of %d frames on the %s — %.1f %% of the signal seen", T, frames, eng,
+             100.0 * cov)
+    return {"energy": db.astype(np.float32), "t": t, "f": f, "coverage": float(cov), "engine": eng}
 
 
 def dehop_rows(rec: np.ndarray, fs: float, segment: int = 1024, row_s: float = 0.25):

@@ -200,9 +200,27 @@ class CellMap:
     chans: np.ndarray                 # the PFB bins kept
     offsets: np.ndarray               # their offsets from the centre (Hz)
     power: np.ndarray                 # [W, C] mean |y|² over elements and the window
-    R: np.ndarray                     # [W, C, nel, nel] summed y·yᴴ
+    R: np.ndarray | None              # [W, C, nel, nel] summed y·yᴴ (dense: the CPU path)
     hops_per_window: int
     nel: int
+    R_cells: dict | None = None       # {(w, c): [nel, nel]} — the card path keeps only gated cells
+    engine: str = "cpu"
+    words: str = ""
+
+    def cov_sum(self, w0: int, w1: int, cols) -> np.ndarray:
+        """Σ y·yᴴ over windows w0..w1 (inclusive) and cell columns `cols`. On
+        the card path, cells under the gate hold no covariance and add
+        nothing (they were noise, well under the busy threshold)."""
+        cols = np.atleast_1d(np.asarray(cols, int))
+        if self.R is not None:
+            return self.R[w0:w1 + 1][:, cols].sum(axis=(0, 1))
+        acc = np.zeros((self.nel, self.nel), np.complex64)
+        for w in range(int(w0), int(w1) + 1):
+            for c in cols:
+                v = self.R_cells.get((w, int(c)))
+                if v is not None:
+                    acc += v
+        return acc
 
     @property
     def freqs(self) -> np.ndarray:
@@ -213,11 +231,104 @@ class CellMap:
         return (np.arange(self.power.shape[0]) + 0.5) * self.window_s
 
 
+#: the card path keeps a cell's covariance only when its power is past this
+#: fraction of the way (in excess over the floor) to the busy threshold
+GATE_FRACTION = 0.5
+
+
+def _ratio_for(pfa: float, cells: int, n_eff: float) -> float:
+    """The power/floor ratio at which `busy` calls a cell (bisection on the
+    same significance the busy test uses)."""
+    thr = _sig.family_threshold(pfa, cells)
+    lo, hi = 1.0, 2.0
+    while float(np.asarray(_sig.from_known_floor(np.array([hi]), n_eff))[0]) < thr and hi < 1e6:
+        hi *= 2.0
+    for _ in range(48):
+        mid = 0.5 * (lo + hi)
+        if float(np.asarray(_sig.from_known_floor(np.array([mid]), n_eff))[0]) < thr:
+            lo = mid
+        else:
+            hi = mid
+    return hi
+
+
+def _cell_map_card(X, fs, nel, plan, chans, w, gate_pfa, engine):
+    """The cell map on the card: one PFB call per window (exactly w hops),
+    the power line from channel_power, the covariance for only the cells past
+    the gate (cov_get_bins). (power [W, C], {(w, c): R}, words) or None."""
+    try:
+        from atk_diffusion.cyclo import gpu as _gpu
+        _gpu._load()
+        import atk_gpu                                       # noqa: PLC0415
+        ok, why = atk_gpu.available()
+        if not ok or not hasattr(atk_gpu.load(), "atkgpu_pfb_cov_get_bins"):
+            log.info("DF cell map stays on the CPU: %s", why or "atk_gpu built before ABI 5")
+            return None
+        tier = _gpu.read_tier()["tier"]
+        if tier == "cpu" and engine != "gpu":
+            log.info("DF cell map stays on the CPU: the RF tier is cpu (the Cognitive Core has the card)")
+            return None
+        budget = _gpu.tier_budget_mb(tier if tier != "cpu" else "floor")
+        hop = plan["hop"]
+        per = w * hop
+        pf = atk_gpu.Pfb(fs, plan["nchan"], OVERSAMPLE, _pfb.TAPS_PER_POLY, _pfb.ATTEN_DB, nel, max_n=per,
+                         ctx=_gpu._ctx(budget))
+    except Exception:                                       # noqa: BLE001
+        log.warning("the DF cell map would not open on the card — the CPU runs", exc_info=True)
+        return None
+    try:
+        n_eff = max(1.0, w / OVERSAMPLE * nel)
+        r_gate = 1.0 + GATE_FRACTION * (_ratio_for(gate_pfa, chans.size, n_eff) - 1.0)
+        powers, cells, hist = [], {}, []
+        floor = None
+        n = X.shape[1]
+        kept = 0
+        for wi, s0 in enumerate(range(0, n - per + 1, per)):
+            pf.process_raw_n([np.ascontiguousarray(X[e, s0:s0 + per]) for e in range(nel)], "cf32", nel,
+                             download=False)
+            _p, mp = pf.channel_power(nel, mean_only=True)
+            row = mp[chans].astype(np.float64)
+            powers.append(row)
+            hist.append(row)
+            if len(hist) > 32:
+                hist.pop(0)
+            if len(hist) >= 8 and (floor is None or wi % 8 == 0):
+                floor = np.maximum(np.median(np.asarray(hist), axis=0), 1e-30)
+            fl = floor if floor is not None else max(float(np.median(row)), 1e-30)
+            gated = np.flatnonzero(row > r_gate * fl)
+            if gated.size:
+                pf.cov_reset()
+                pf.cov_accumulate()
+                Rg = pf.cov_get_bins(nel, chans[gated])
+                for j, c in enumerate(gated):
+                    cells[(wi, int(c))] = Rg[j]
+                kept += gated.size
+        if not powers:
+            return None
+        W = len(powers)
+        words = (f"the cell map on the card (atk_gpu): {W} windows × {chans.size} cells; the covariance of "
+                 f"{kept} cells past the gate ({100.0 * kept / max(1, W * chans.size):.2f} %) came back")
+        log.info(words)
+        return np.asarray(powers), cells, words
+    except Exception:                                       # noqa: BLE001
+        log.warning("the DF cell map failed on the card — the CPU runs", exc_info=True)
+        return None
+    finally:
+        pf.close()
+
+
 def cell_map(X: np.ndarray, fs: float, center_hz: float, f_lo: float = 0.0, f_hi: float = 0.0,
              spacing: float = SPACING_HZ, window_s: float = WINDOW_S, block_s: float = 0.25,
-             engine: str = "auto") -> CellMap:
+             engine: str = "auto", gate_pfa: float = 1e-3) -> CellMap:
     """X (nel, n) element streams → the cell map between f_lo and f_hi
-    (absolute Hz; both 0 = the usable span)."""
+    (absolute Hz; both 0 = the usable span).
+
+    engine "auto" runs it ON THE CARD when the input rate (all elements) is
+    at least TargetChannel's CARD_MIN_RATE — a wideband array (an X410's 4
+    channels at 491.52 MS/s is ~78 600 cells of 6.25 kHz, 10 MB of
+    covariance every 5 ms) swamps the CPU's dense map — keeping only the
+    covariance of cells past the gate; "gpu" forces it, "atkdsp"/"numpy"
+    keep the dense CPU map."""
     X = np.atleast_2d(np.asarray(X, np.complex64))
     nel, n = X.shape
     plan = _pfb.plan_grid(fs, spacing, OVERSAMPLE)
@@ -244,6 +355,12 @@ def cell_map(X: np.ndarray, fs: float, center_hz: float, f_lo: float = 0.0, f_hi
     if chans.size == 0:
         raise ValueError("no channel lies between those two frequencies inside the span")
     w = max(4, int(round(window_s * plan["fs_out"])))
+    if engine == "gpu" or (engine == "auto" and fs * nel >= _pfb.CARD_MIN_RATE):
+        got = _cell_map_card(X, fs, nel, plan, chans, w, gate_pfa, engine)
+        if got is not None:
+            pw, cells, words = got
+            return CellMap(fs, center_hz, plan["spacing"], plan["fs_out"], w / plan["fs_out"], chans, off[chans],
+                           pw, None, w, nel, R_cells=cells, engine="gpu", words=words)
     powers, covs = [], []
     carry = np.zeros((nel, chans.size, 0), np.complex64)
     blk = max(plan["hop"], int(block_s * fs))
@@ -381,7 +498,7 @@ def df_bursts(cm: CellMap, manifold, geometry, pfa: float = 1e-3, min_cells: int
         bw, ci = occupied_bw(e, cm.spacing)
         f = float(cm.freqs[c0] - 0.5 * cm.spacing + ci * cm.spacing)
         cols = np.unique(cc)
-        R = cm.R[w0:w1 + 1][:, cols].sum(axis=(0, 1))
+        R = cm.cov_sum(w0, w1, cols)
         hops = (w1 - w0 + 1) * cols.size * cm.hops_per_window
         snaps = max(1, hops // OVERSAMPLE)
         b = bearing(R / max(hops, 1), snaps, f, bw, manifold, geometry, method)
@@ -468,7 +585,7 @@ def df_pattern(cm: CellMap, pat, manifold, geometry, bw_hz: float, method: str =
         cols = np.flatnonzero(np.abs(cm.freqs - f) <= 0.5 * max(bw_hz, cm.spacing))
         if w1 < w0 or cols.size == 0:
             continue
-        R = cm.R[w0:w1 + 1][:, cols].sum(axis=(0, 1))
+        R = cm.cov_sum(w0, w1, cols)
         n = (w1 - w0 + 1) * cols.size * cm.hops_per_window
         hops.append((f, R / max(n, 1), max(1, n // OVERSAMPLE), t0))
         Rsum += R

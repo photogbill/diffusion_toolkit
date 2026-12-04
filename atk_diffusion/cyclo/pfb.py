@@ -524,11 +524,79 @@ def referee(seconds: float = 2.0, fs: float = 2.4e6, channel_hz: float = 12_500.
 # ---------------------------------------------------------------------------
 # One operator box: Bill's overlap-save extractor (atkdsp §28a)
 # ---------------------------------------------------------------------------
+#: input rate (samples/s, all elements together) above which TargetChannel's
+#: "auto" moves the cut onto the card: one CPU core running the C Osx is
+#: comfortable below it and falls behind well before an X410's 491.52 MS/s.
+CARD_MIN_RATE = 25e6
+
+
+def osx_taps(fs: float, bw: float, decim: int, nfft: int, atten_db: float = ATTEN_DB):
+    """The taps atkdsp_osx_add designs for this box — lowpass fp = bw/2, stop
+    at the channel rate − bw/2 (capped at fs/2), from atkdsp's own designer
+    (its numpy twin, line for line), capped to nfft/2+1 and renormalised to
+    DC gain 1 exactly as the C does. None without the twin."""
+    _mod, ref, _why = atkdsp_modules()
+    if ref is None or not hasattr(ref, "design_lowpass"):
+        return None
+    chan_rate = fs / decim
+    fp, fstop = 0.5 * bw, min(chan_rate - 0.5 * bw, 0.5 * fs)
+    if fstop <= fp:
+        return None
+    t = np.asarray(ref.design_lowpass(fp, fstop, float(atten_db), fs), np.float32)
+    ov = nfft // 2
+    if t.size > ov + 1:
+        t = t[: ov + 1].astype(np.float64)
+        sm = t.sum() or 1.0
+        t = (t / sm).astype(np.float32)
+    return t
+
+
+def _open_card_osx(fs, nfft, bw, offset, decim, nel, atten_db, engine, max_n=1 << 22):
+    """(atk_gpu.osx.Osx or None, words). The card when atk_gpu has §34, the
+    RF tier is not "cpu" (the Cognitive Core keeps the card) — unless engine
+    is "gpu" — and the taps can be designed. Never raises."""
+    try:
+        from atk_diffusion.cyclo import gpu as _gpu
+        _gpu._load()
+        from atk_gpu import osx as _gosx                    # noqa: PLC0415
+        ok, why = _gosx.available_osx()
+        if not ok:
+            return None, why
+        tier = _gpu.read_tier()["tier"]
+        if tier == "cpu" and engine != "gpu":
+            return None, "the RF tier is cpu — the Cognitive Core has the card"
+        taps = osx_taps(fs, bw, decim, nfft, atten_db)
+        if taps is None:
+            return None, "atkdsp's designer twin is not importable, so the card has no taps"
+        budget = _gpu.tier_budget_mb(tier if tier != "cpu" else "floor")
+        h = _gosx.Osx(fs, nfft, taps, offset, decim, nel, max_n, _gpu._ctx(budget))
+        return h, f"the overlap-save extractor on the card (atk_gpu §34), nfft {nfft}"
+    except Exception as exc:                                # noqa: BLE001
+        log.warning("the target extractor would not open on the card", exc_info=True)
+        return None, f"the card would not open it ({exc})"
+
+
 def _pow2_decim(fs: float, bw: float, nfft: int) -> int:
     d = 1
     while fs / (2 * d) >= 2.5 * bw and nfft % (4 * d) == 0:
         d *= 2
     return d
+
+
+def _raw_to_c64(raw, fmt: str) -> np.ndarray:
+    """atk_gpu's unpack on the CPU (the same scales)."""
+    b = np.frombuffer(raw, np.uint8) if not isinstance(raw, np.ndarray) else np.ascontiguousarray(raw).view(np.uint8).ravel()
+    if fmt in ("cf32", "cf32_le"):
+        return b.view(np.complex64).copy()
+    if fmt in ("ci16", "ci16_le", "cs16", "ci16q11"):
+        v = b.view(np.int16).astype(np.float32) / (2048.0 if fmt == "ci16q11" else 32768.0)
+    elif fmt == "ci8":
+        v = b.view(np.int8).astype(np.float32) / 128.0
+    elif fmt == "cu8":
+        v = (b.astype(np.float32) - 127.5) / 127.5
+    else:
+        raise ValueError(f"unknown raw format {fmt!r}")
+    return (v[0::2] + 1j * v[1::2]).astype(np.complex64)
 
 
 class TargetChannel:
@@ -540,8 +608,12 @@ class TargetChannel:
     phase-coherent. Landed on fs / 2^k, the lowest power-of-two rate at least
     2.5× the box (four or more samples a symbol, and no arbitrary resampler).
 
-    Without the atkdsp library it falls back to the streamed WOLA cut the
-    first build used (`survey.StreamChannelizer`), per element, and says so."""
+    Above CARD_MIN_RATE (all elements together) "auto" runs the cut ON THE
+    CARD (atk_gpu §34, the same arithmetic with atkdsp's own taps) — one CPU
+    core falls behind a wideband receiver; "gpu" forces it, "atkdsp" keeps
+    it on the CPU. Without the atkdsp library it falls back to the streamed
+    WOLA cut the first build used (`survey.StreamChannelizer`), per element,
+    and says so."""
 
     def __init__(self, fs: float, bw_hz: float, offset_hz: float = 0.0, nel: int = 1,
                  engine: str = "auto", atten_db: float = ATTEN_DB):
@@ -554,8 +626,19 @@ class TargetChannel:
         self.decim = d
         self.fs_out = self.fs / d
         self._lc = 0                       # samples short of the next block (as the C keeps)
-        self.engine, self.engine_words, self.osx, self._wola = "", "", None, None
-        mod, _ref, why = atkdsp_modules() if engine in ("auto", "atkdsp") else (None, None, "")
+        self.engine, self.engine_words, self.osx, self._wola, self.card = "", "", None, None, None
+        why = ""
+        if engine == "gpu" or (engine == "auto" and self.fs * self.nel >= CARD_MIN_RATE):
+            self.card, cw = _open_card_osx(self.fs, self.nfft, self.bw, self.offset, d, self.nel,
+                                           float(atten_db), engine)
+            if self.card is not None:
+                self.engine, self.engine_words = "gpu", cw
+                self.fs_out = self.card.out_rate
+            else:
+                why = cw
+        mod, _ref, why2 = (atkdsp_modules() if engine in ("auto", "atkdsp") and self.card is None
+                           else (None, None, ""))
+        why = why or why2
         if mod is not None and hasattr(mod, "Osx"):
             try:
                 self.osx = mod.Osx(self.fs, self.nfft, float(atten_db), self.nel)
@@ -569,7 +652,7 @@ class TargetChannel:
                 log.warning("atkdsp Osx would not open — the WOLA cut runs", exc_info=True)
                 why = str(exc)
                 self.osx = None
-        if self.osx is None:
+        if self.osx is None and self.card is None:
             from atk_diffusion.cyclo.proposer import probe_decimation
             from atk_diffusion.cyclo.survey import StreamChannelizer
             self._wola = [StreamChannelizer(self.fs, 0.5 * self.bw, self.bw,
@@ -587,6 +670,9 @@ class TargetChannel:
         """xs: one array per element (equal length) → one array per element,
         all the same length."""
         xs = [np.asarray(v, np.complex64).ravel() for v in xs[: self.nel]]
+        if self.card is not None:
+            y = self.card.process_n(xs)
+            return [y[e].copy() for e in range(self.nel)]
         if self.osx is not None:
             return self._c_process(xs)
         return [w.push(v)[self.ci] if v.size else np.zeros(0, np.complex64)
@@ -626,9 +712,28 @@ class TargetChannel:
         m = int(counts[self.ch])
         return [bufs[e][:m].copy() for e in range(self.nel)]
 
+    def push_raw(self, raws, fmt: str) -> list:
+        """The radio's own samples (one buffer per element, atk_gpu format
+        name): unpacked ON THE CARD with the card engine; converted here
+        otherwise."""
+        if self.card is not None:
+            y = self.card.process_raw_n(list(raws)[: self.nel], fmt)
+            return [y[e].copy() for e in range(self.nel)]
+        return self.push([_raw_to_c64(r, fmt) for r in list(raws)[: self.nel]])
+
+    def close(self) -> None:
+        if self.card is not None:
+            try:
+                self.card.close()
+            except Exception:                               # noqa: BLE001
+                log.warning("target extractor close failed", exc_info=True)
+            self.card = None
+
     def reset(self) -> None:
         self._lc = 0
-        if self.osx is not None:
+        if self.card is not None:
+            self.card.reset()
+        elif self.osx is not None:
             self.osx.reset()
         else:
             for w in self._wola:
