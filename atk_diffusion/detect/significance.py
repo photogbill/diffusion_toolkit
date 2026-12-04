@@ -233,6 +233,46 @@ def log_gammainc(a, x) -> np.ndarray:
         return np.log(np.maximum(-np.expm1(lq), 1e-300))
 
 
+def _erfc(x) -> np.ndarray:
+    """erfc for x ≥ 0, vectorised (Numerical Recipes erfcc, relative error
+    < 1.2e-7) — numpy has no erfc and scipy may be absent."""
+    z = np.abs(np.asarray(x, dtype=np.float64))
+    t = 1.0 / (1.0 + 0.5 * z)
+    poly = (-z * z - 1.26551223 + t * (1.00002368 + t * (0.37409196 + t * (
+        0.09678418 + t * (-0.18628806 + t * (0.27886807 + t * (-1.13520398
+        + t * (1.48851587 + t * (-0.82215223 + t * 0.17087277)))))))))
+    return t * np.exp(poly)
+
+
+def log_norm_sf(z) -> np.ndarray:
+    """log P(Z > z) for a standard normal, vectorised and stable far into
+    the upper tail."""
+    z = np.asarray(z, dtype=np.float64)
+    out = np.empty(z.shape)
+    pos = z >= 0
+    zp = z[pos]
+    t = 1.0 / (1.0 + 0.5 * zp / math.sqrt(2.0))
+    zz = zp / math.sqrt(2.0)
+    poly = (-zz * zz - 1.26551223 + t * (1.00002368 + t * (0.37409196 + t * (
+        0.09678418 + t * (-0.18628806 + t * (0.27886807 + t * (-1.13520398
+        + t * (1.48851587 + t * (-0.82215223 + t * 0.17087277)))))))))
+    out[pos] = np.log(0.5 * t) + poly
+    zn = z[~pos]
+    out[~pos] = np.log1p(-0.5 * _erfc(-zn / math.sqrt(2.0)))
+    return out
+
+
+def log_norm_cdf(z) -> np.ndarray:
+    return log_norm_sf(-np.asarray(z, dtype=np.float64))
+
+
+#: Above this many averages the known-floor null uses the Wilson–Hilferty
+#: cube-root normal form of the gamma (fast, and within a few per cent of
+#: the exact tail out to 10⁻⁶ — checked in the tests); at or below it, the
+#: exact incomplete gamma.
+WH_ABOVE = 64.0
+
+
 # ---------------------------------------------------------------------------
 # Known nulls
 # ---------------------------------------------------------------------------
@@ -283,6 +323,10 @@ def from_known_floor(x_over_floor, n_avg: float = 1.0) -> np.ndarray:
     x = np.asarray(x_over_floor, dtype=np.float64)
     if n == 1.0:
         return from_exponential(x)
+    if n > WH_ABOVE:
+        c = 1.0 / (9.0 * n)
+        z = (np.cbrt(np.maximum(x, 0.0)) - (1.0 - c)) / math.sqrt(c)
+        return from_logp(log_norm_sf(z))
     return from_logp(log_gammaincc(n, n * np.maximum(x, 0.0)))
 
 
@@ -395,15 +439,7 @@ def _sk_lower_fit(x, M) -> np.ndarray:
 
 
 def _log_norm_cdf(z) -> np.ndarray:
-    z = np.asarray(z, dtype=np.float64)
-    out = np.empty(z.shape)
-    big = z < -8.0
-    zz = z[~big]
-    out[~big] = np.log(np.maximum(0.5 * np.vectorize(math.erfc, otypes=[float])(
-        -zz / math.sqrt(2.0)) if zz.size else zz, 1e-300))
-    zb = z[big]
-    out[big] = -0.5 * zb * zb - np.log(-zb * math.sqrt(2 * math.pi))
-    return out
+    return log_norm_cdf(z)
 
 
 def _sk_logp_tail(x, M, upper: bool) -> np.ndarray:

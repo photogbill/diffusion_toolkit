@@ -168,6 +168,23 @@ def _cp_entries(cl: list) -> list[dict]:
 # ---------------------------------------------------------------------------
 # The channel grid — a polyphase (WOLA) channelizer
 # ---------------------------------------------------------------------------
+def _firwin(numtaps: int, cutoff: float, fs: float, window=("kaiser", 8.0)):
+    """scipy.signal.firwin when installed; else the same low-pass (windowed
+    sinc, Kaiser window, unit gain at 0 Hz) in numpy, so the channelizer
+    runs where scipy is absent (the multi-waterfall survey, a minimal
+    install). The two agree to float precision."""
+    try:
+        from scipy.signal import firwin as _sp
+        return _sp(numtaps, cutoff, fs=fs, window=window)
+    except ImportError:
+        L = int(numtaps)
+        beta = float(window[1]) if isinstance(window, tuple) else 8.0
+        fc = float(cutoff) / (0.5 * float(fs))          # 0..1 of Nyquist
+        m = np.arange(L) - (L - 1) / 2.0
+        h = fc * np.sinc(fc * m) * np.kaiser(L, beta)
+        return h / np.sum(h)
+
+
 def channelise(x, fs: float, spacing_hz: float, width_hz: float,
                decim: int, usable: float = USABLE, taps_per_phase: int = 8,
                chunk: int = 2048) -> tuple:
@@ -182,7 +199,7 @@ def channelise(x, fs: float, spacing_hz: float, width_hz: float,
     reaching beyond ±usable·fs are dropped. The output is delayed by the
     filter's (L−1)/2 input samples, which the info records."""
     from numpy.lib.stride_tricks import sliding_window_view
-    from scipy.signal import firwin
+    firwin = _firwin
     x = np.asarray(x).astype(np.complex64, copy=False)
     fs = float(fs)
     M = max(2, int(round(fs / float(spacing_hz))))
