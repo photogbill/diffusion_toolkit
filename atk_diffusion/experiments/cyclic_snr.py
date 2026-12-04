@@ -265,6 +265,7 @@ def run(rf=None, profile: str = "rtlsdr_2400000_cu8", *,
         try:
             result["reports"] = [str(p) for p in write(rf, pid, result, out_dir)
                                  if p is not None]
+            result["files"] = list(result["reports"])      # what the CLI lists
         except Exception:                                   # noqa: BLE001
             log.error("the cyclic experiment's report could not be written",
                       exc_info=True)

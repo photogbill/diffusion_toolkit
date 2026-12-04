@@ -1637,6 +1637,22 @@ def _exp_cyclic_snr(ctx, rf):
     return r, CS.report_lines(r)
 
 
+def _exp_multi_waterfall(ctx, rf):
+    from atk_diffusion.experiments import multi_waterfall as MW
+    a = ctx.a
+    pid = _profile_id(a.profile)
+    md = lambda v: _model_dir(rf, pid, v) if v else None     # noqa: E731
+    learned = {"waterfall": md(a.waterfall), "cyclic_model": md(a.cyclic_model),
+               "fuser": md(a.fuser)}
+    r = MW.run(rf, pid, classes=tuple(_words(a.classes)),
+               snrs_db=tuple(_floats(a.snrs, "--snrs")),
+               dwells=tuple(int(v) for v in _floats(a.dwells, "--dwells")),
+               window_s=float(a.window), trials=int(a.trials),
+               noise_trials=int(a.noise_trials), pfa=float(a.pfa), seed=int(a.seed),
+               learned=learned, dehop=bool(a.dehop), progress=ctx.progress)
+    return r, list(r.get("verdict", []))
+
+
 def _exp_augment(ctx, rf):
     from atk_diffusion.experiments import augment_eval as AE
     a = ctx.a
@@ -1958,6 +1974,9 @@ EXPERIMENTS = {
     "cyclic-snr": (_exp_cyclic_snr, "P5", "experiments.cyclic_snr.run",
                    "runs here on synthetic noise; a trained cyclic finder and fuser "
                    "for their curves; your own profile for the real numbers"),
+    "multi-waterfall": (_exp_multi_waterfall, "M7", "experiments.multi_waterfall.run",
+                        "runs here on synthetic windows (numpy); trained finders "
+                        "(--waterfall / --cyclic-model / --fuser) for their curves"),
     "augment":    (_exp_augment, "B4", "experiments.augment_eval.run",
                    "trains a small TFD-lite on stand-ins; GPU for real sizes"),
     "detector":   (_exp_detector, "B1/B2", "experiments.detector_eval.evaluate_detector",
@@ -3121,6 +3140,20 @@ def _add_experiment_parsers(sub, common) -> None:
     p.add_argument("--cyclic-model", default=None, help="a trained cyclic finder")
     p.add_argument("--fuser", default=None, help="a trained fuser")
     p.add_argument("--seconds", type=float, default=None, help="window length (default: a tile)")
+
+    p = exp("multi-waterfall", "rtlsdr_2400000_cu8")
+    p.add_argument("--classes", default="dmr,bpsk,qpsk")
+    p.add_argument("--snrs", default="-27,-24,-21,-18,-15,-12,-9,-6,-3,0",
+                   help="in-band SNRs, dB")
+    p.add_argument("--dwells", default="1,4,16", help="dwell lengths in windows")
+    p.add_argument("--window", type=float, default=1.0, help="one window, seconds")
+    p.add_argument("--trials", type=int, default=10)
+    p.add_argument("--noise-trials", type=int, default=40)
+    p.add_argument("--pfa", type=float, default=0.05, help="window false-alarm rate")
+    p.add_argument("--waterfall", default=None, help="a trained 2D proposer or stack finder")
+    p.add_argument("--cyclic-model", default=None, help="a trained cyclic finder")
+    p.add_argument("--fuser", default=None, help="a trained fuser")
+    p.add_argument("--dehop", action="store_true", help="also measure the dehop gain")
 
     p = exp("augment", "rtlsdr_2400000_cu8")
     p.add_argument("--augmenter", default=None, help="a trained augmenter (else one is trained)")
