@@ -66,7 +66,7 @@ from atk_diffusion.provenance import sha256_path
 
 MANIFEST = "manifest.json"
 SPLITS = ("train", "val", "test")
-KINDS = ("narrowband", "wideband")
+KINDS = ("narrowband", "wideband", "audio")   # audio: library.audio (P4)
 
 #: Narrowband per-example label arrays (ARCHITECTURE §5), plus `t_s` — an
 #: optional extension this module reads when present: seconds since the

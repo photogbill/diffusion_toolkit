@@ -88,6 +88,7 @@ TRAIN_KINDS = {
     "anomaly":     "the flow-anomaly model (research, CyberWolf)",
     "proposer_cyclic": "the cyclic finder (the 2D proposer's FCOS on the cyclic picture) from a wideband dataset built with --cyclic",
     "fuser":       "the fuser: one calibrated score from the energy, cyclic and learned finders",
+    "audioclass":  "the audio recognizer (a signal by how it SOUNDS) from a library audio dataset",
 }
 
 
@@ -932,6 +933,19 @@ def _train_fuser(ctx, rf, pid):
     return _saved_model(ctx, d, "the fuser")
 
 
+def _train_audioclass(ctx, rf, pid):
+    from atk_diffusion.learn import audioclass
+    a = ctx.a
+    d = audioclass.train(rf, pid, _dataset_dir(rf, pid, a.dataset), a.name,
+                         int(a.epochs),
+                         iq_model=_model_dir(rf, pid, a.iq_model) if a.iq_model else None,
+                         batch_size=int(a.batch_size), lr=float(a.lr or 1e-3),
+                         device=a.device, seed=int(a.seed), threads=a.threads,
+                         overwrite=bool(a.overwrite), progress=ctx.progress,
+                         should_stop=ctx.should_stop)
+    return _saved_model(ctx, d, "the audio recognizer")
+
+
 def _train_classifier(ctx, rf, pid):
     from atk_diffusion.learn import classifier1d
     a = ctx.a
@@ -1261,7 +1275,8 @@ _TRAINERS = {"proposer": _train_proposer, "classifier": _train_classifier,
              "position": _train_position, "vitals": _train_vitals,
              "genclass": _train_genclass, "beacon": _train_beacon,
              "anomaly": _train_anomaly,
-             "proposer_cyclic": _train_proposer_cyclic, "fuser": _train_fuser}
+             "proposer_cyclic": _train_proposer_cyclic, "fuser": _train_fuser,
+             "audioclass": _train_audioclass}
 #: kinds that are not per receiver profile (no --profile needed)
 _NO_PROFILE = ("radiomap", "position", "vitals", "anomaly")
 
@@ -2644,6 +2659,29 @@ def cmd_library_plan(ctx) -> dict:
     return p
 
 
+def cmd_library_listen(ctx) -> dict:
+    from atk_diffusion.library import audio
+    a = ctx.a
+    d = audio.set_listen(ctx.rf(create=True), _profile_id(a.profile), a.type,
+                         not a.not_clear, a.mode)
+    ctx.say(f"{a.type}: {'a clear sound' if d['clear'] else 'not by ear'}, "
+            f"listened to as {audio.MODE_WORDS[d['mode']]}")
+    return d
+
+
+def cmd_library_audio(ctx) -> dict:
+    from atk_diffusion.library import audio
+    a = ctx.a
+    rf = ctx.rf(create=True)
+    m = audio.build_audio_dataset(
+        rf, _profile_id(a.profile), a.name,
+        types=tuple(_words(a.types)) if a.types else None,
+        seconds=float(a.seconds), seed=int(a.seed), progress=ctx.progress,
+        overwrite=bool(a.overwrite), should_stop=ctx.should_stop)
+    ctx.say(f"audio dataset {m['name']}: {m['splits']} — {m['path']}")
+    return m
+
+
 def cmd_library_train(ctx) -> dict:
     from atk_diffusion.library import train
     a = ctx.a
@@ -2848,6 +2886,17 @@ def _add_train_parsers(sub, common) -> None:
                    help="leave the non-learned cyclic proposer out")
     p.add_argument("--max-scenes", type=int, default=None, help="cap the scenes per split")
     p.add_argument("--overwrite", action="store_true")
+
+    p = kind("audioclass")
+    p.add_argument("--dataset", required=True,
+                   help="an audio dataset (`library audio`)")
+    p.add_argument("--iq-model", default=None,
+                   help="a trained 1D classifier: graded on the same held-out cuts")
+    p.add_argument("--epochs", type=int, default=30)
+    p.add_argument("--batch-size", type=int, default=32)
+    p.add_argument("--lr", type=float, default=None)
+    p.add_argument("--overwrite", action="store_true")
+    dev(p)
 
     p = kind("classifier")
     p.add_argument("--dataset", required=True, help="a narrowband dataset (name or folder)")
@@ -3506,6 +3555,16 @@ def _add_library_parsers(sub, common) -> None:
     v.add_argument("--name", default="")
     v.add_argument("--device", default="auto")
     v.add_argument("--seed", type=int, default=0)
+    v = act("listen", "say whether a type has a clear sound, and how it is listened to")
+    v.add_argument("--type", required=True)
+    v.add_argument("--mode", default="nfm", choices=("nfm", "am", "usb", "lsb"))
+    v.add_argument("--not-clear", action="store_true", help="untick it")
+    v = act("audio", "the ticked types' cuts as an audio (log-mel) dataset")
+    v.add_argument("--name", required=True)
+    v.add_argument("--types", default="", help="comma list (default: every ticked type)")
+    v.add_argument("--seconds", type=float, default=2.0)
+    v.add_argument("--seed", type=int, default=0)
+    v.add_argument("--overwrite", action="store_true")
     v = act("train-finder", "build scenes, train and judge the finder")
     v.add_argument("--preset", default="normal")
     v.add_argument("--scenes", type=int, default=None)
@@ -3564,6 +3623,8 @@ _COMMANDS = {
     ("library", "generate"): cmd_library_generate,
     ("library", "plan"): cmd_library_plan,
     ("library", "train"): cmd_library_train,
+    ("library", "listen"): cmd_library_listen,
+    ("library", "audio"): cmd_library_audio,
     ("library", "train-finder"): cmd_library_train_finder,
     ("library", "models"): cmd_library_models,
     ("library", "retire"): cmd_library_retire,
