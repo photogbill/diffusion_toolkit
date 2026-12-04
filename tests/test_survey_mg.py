@@ -97,3 +97,18 @@ def test_pinned_referee_matches_this_numpy():
     fresh = G.referee_data()
     for k in ("stats", "sums", "best", "lag0", "windows", "scale"):
         assert np.allclose(z[k], fresh[k], rtol=1e-6, atol=1e-7), k
+
+
+def test_survey_runs_on_bills_pfb_and_keeps_the_wola_option(tmp_path):
+    from atk_diffusion.cyclo.pfb import ChannelBank
+    fs = 400_000.0
+    sv = Survey(fs, 0.0, levels_s=(0.25,), engine="cpu", tier_file=tmp_path / "none.json")
+    assert isinstance(sv.chz, ChannelBank) and sv.chz.engine in ("atkdsp", "numpy")
+    st = sv.status()
+    assert st["channelizer"] == sv.chz.engine and "Bill's PFB" in st["words"]
+    assert np.allclose(np.diff(sv.chz.centres), sv.chz.spacing / 2)
+    sv.push(np.zeros(20_000, np.complex64))
+    old = Survey(fs, 0.0, levels_s=(0.25,), engine="cpu", tier_file=tmp_path / "none.json",
+                 channelizer="wola")
+    assert isinstance(old.chz, StreamChannelizer)
+    assert "WOLA" in old.status()["words"]

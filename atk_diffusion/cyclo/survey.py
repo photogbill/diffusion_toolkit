@@ -21,10 +21,17 @@ THE ENGINE. The pyramid runs on the card (atk_gpu ABI 4, `cyclo.gpu`) when it
 answers and the tier allows; on the CPU otherwise. When ATK's tier drops
 (the Cognitive Core needs the card) the survey moves its running sums to the
 CPU AT ONCE — nothing integrated is lost — and moves back up only after the
-tier has held for 30 s (`cyclo.gpu.TierWatch`). The channelizer itself runs
-on the CPU here (a streamed `proposer.channelise`, phase-continuous across
-blocks); atk_gpu's `Pfb` has a different prototype and layout, so putting the
-channelizer on the card needs its own referee and is noted as the next step.
+tier has held for 30 s (`cyclo.gpu.TierWatch`).
+
+THE CHANNELIZER is Bill's polyphase filterbank (atkdsp §28b, atk_gpu §28b),
+through `cyclo.pfb.ChannelBank`: two element streams on one block clock give
+the half-overlapped grid, on the card beside the pyramid when the pyramid is
+there, else in C (atkdsp), else the numpy twin — and it moves with the
+pyramid, seamlessly, when the tier does (2026-12-04, Bill: *"Can we use the
+channelizer I already have built?"*). `channelizer="wola"` keeps the first
+build's streamed `proposer.channelise` (`StreamChannelizer`, still used by
+the Dwell and the hop survey, whose channels are narrower than their
+spacing).
 
 KEEPING UP. `status()` reports the load (processing time / signal time) and
 the backlog in seconds. The survey never drops samples on its own: the
@@ -41,6 +48,7 @@ import numpy as np
 
 from atk_diffusion.cyclo import accumulate as _acc
 from atk_diffusion.cyclo import gpu as _gpu
+from atk_diffusion.cyclo import pfb as _pfb
 from atk_diffusion.cyclo.proposer import USABLE, _firwin, probe_decimation
 
 log = logging.getLogger(__name__)
@@ -116,26 +124,33 @@ class Survey:
     def __init__(self, fs: float, center_hz: float = 0.0, channel_hz: float = 12_500.0,
                  levels_s=DEFAULT_LEVELS_S, geometry: _acc.AccumulatorGeometry | None = None,
                  engine: str = "auto", tier_file=None, pfa: float = 1e-3,
-                 usable: float = USABLE):
+                 usable: float = USABLE, channelizer: str = "pfb"):
         self.fs = float(fs)
         self.center_hz = float(center_hz)
         self.channel_hz = float(channel_hz)
         self.levels = tuple(float(v) for v in levels_s)
         self.pfa = float(pfa)
         self.engine_pref = engine
-        decim = probe_decimation(self.fs, self.channel_hz)
-        self.chz = StreamChannelizer(self.fs, 0.5 * self.channel_hz, self.channel_hz,
-                                     decim, usable)
+        self.watch = _gpu.TierWatch(tier_file)
+        self.watch.poll()
+        self.channelizer = channelizer
+        if channelizer == "wola":
+            decim = probe_decimation(self.fs, self.channel_hz)
+            self.chz = StreamChannelizer(self.fs, 0.5 * self.channel_hz, self.channel_hz,
+                                         decim, usable)
+        else:
+            card_ok = engine != "cpu" and self.watch.tier != "cpu"
+            self.chz = _pfb.ChannelBank(self.fs, self.channel_hz, usable,
+                                        engine="auto" if card_ok else "cpu")
         self.fs_c = self.chz.fs_out
         g = geometry or _acc.AccumulatorGeometry()
         if geometry is None:
             g.segment = _acc.pyramid_segment(self.fs_c, min(self.levels))
         self.g = g
-        self.watch = _gpu.TierWatch(tier_file)
-        self.watch.poll()
         self.pyr, self.engine_words = _gpu.make_pyramid(
             self.fs_c, self.levels, self.g, self.chz.channels, self.pfa,
             engine, self.watch.tier)
+        self._bank_follow("start")
         self.signal_s = 0.0
         self.busy_s = 0.0
         self._load = None
@@ -149,6 +164,24 @@ class Survey:
     def engine(self) -> str:
         return getattr(self.pyr, "engine", "cpu")
 
+    @property
+    def chz_engine(self) -> str:
+        return getattr(self.chz, "engine", "numpy (WOLA)")
+
+    def _bank_follow(self, why: str) -> None:
+        """Keep the channelizer where the pyramid is: on the card with it,
+        off the card (C, else numpy) without it. Never raises."""
+        if not isinstance(self.chz, _pfb.ChannelBank):
+            return
+        try:
+            if self.engine == "gpu" and self.chz.engine != "gpu":
+                self.chz.move_to("gpu", why)
+            elif self.engine != "gpu" and self.chz.engine == "gpu":
+                self.chz.move_to("cpu", why)
+        except Exception:                               # noqa: BLE001
+            log.warning("the channelizer could not follow the pyramid (%s)", why,
+                        exc_info=True)
+
     def _tier_check(self) -> None:
         move = self.watch.poll()
         if move == "down" and self.engine == "gpu":
@@ -158,6 +191,7 @@ class Survey:
                 self.engine_words = f"CPU (numpy) — stepped down: {self.watch.why}"
                 self.moves.append((time.time(), "gpu→cpu", self.watch.why))
                 log.warning("survey stepped down to the CPU: %s", self.watch.why)
+                self._bank_follow("stepped down")
         elif move == "up" and self.engine == "cpu" and self.engine_pref != "cpu":
             ok, why = _gpu.card_status()
             if ok:
@@ -167,6 +201,7 @@ class Survey:
                     self.engine_words = (f"GPU (atk_gpu) — back up: "
                                          f"{_gpu.TIER_WORDS[self.watch.tier]}")
                     self.moves.append((time.time(), "cpu→gpu", self.watch.why))
+                    self._bank_follow("back up")
                 except Exception:                       # noqa: BLE001
                     log.warning("survey could not move back to the card",
                                 exc_info=True)
@@ -225,12 +260,14 @@ class Survey:
     def status(self) -> dict:
         ld = self._load or 0.0
         behind = max(0.0, self.busy_s - self.signal_s)
+        chw = getattr(self.chz, "engine_words", "the WOLA channelizer (numpy)")
         words = (f"{self.chz.channels} channels × {len(self.levels)} levels on "
-                 f"{self.engine_words}; load {ld:.2f}")
+                 f"{self.engine_words}; channelizer: {chw}; load {ld:.2f}")
         words += (" — keeping up" if ld < 1.0 else
                   f" — BEHIND: {behind:,.1f} s of backlog after {self.signal_s:,.1f} s "
                   "of signal (the card, fewer channels or a narrower span would fix it)")
-        return {"engine": self.engine, "tier": self.watch.tier, "tier_why": self.watch.why,
+        return {"engine": self.engine, "channelizer": self.chz_engine,
+                "tier": self.watch.tier, "tier_why": self.watch.why,
                 "channels": self.chz.channels, "fs_channel": self.fs_c,
                 "segment": self.g.segment, "levels": self.levels, "load": ld,
                 "behind_s": behind, "signal_s": self.signal_s, "moves": list(self.moves),

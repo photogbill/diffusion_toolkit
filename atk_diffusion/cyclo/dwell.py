@@ -44,8 +44,6 @@ from pathlib import Path
 import numpy as np
 
 from atk_diffusion.cyclo import accumulate as _acc
-from atk_diffusion.cyclo.proposer import probe_decimation
-from atk_diffusion.cyclo.survey import StreamChannelizer
 from atk_diffusion.detect import significance as _sig
 
 log = logging.getLogger(__name__)
@@ -142,13 +140,18 @@ class Dwell:
         self.out.mkdir(parents=True, exist_ok=True)
         fs = float(spec.input_fs)
         bw = float(spec.bandwidth_hz)
+        # Bill's overlap-save extractor (atkdsp §28a) cuts the box; both
+        # receivers of a pair on one block clock (2026-12-04). The WOLA cut
+        # of the first build is its fallback without the atkdsp library.
         if fs > 2.5 * bw * 1.2:
-            self.chz = StreamChannelizer(fs, 0.5 * bw, bw, probe_decimation(fs, bw),
-                                         usable=0.5)
-            self.ci = int(np.argmin(np.abs(self.chz.centres)))
-            self.fs_c = self.chz.fs_out
+            from atk_diffusion.cyclo.pfb import TargetChannel
+            self.tc = TargetChannel(fs, bw, 0.0, nel=2 if spec.pair else 1)
+            self.fs_c = self.tc.fs_out
         else:
-            self.chz, self.ci, self.fs_c = None, 0, fs
+            self.tc, self.fs_c = None, fs
+        self.chz = self.tc                                  # (the first build's name)
+        self.channelizer_words = (self.tc.engine_words if self.tc is not None
+                                  else "none — the box fills the receiver's span")
         seg = int(spec.segment) or int(2 ** max(8, round(math.log2(0.5 * self.fs_c))))
         self.g = _acc.AccumulatorGeometry(segment=seg, span=min(128, seg // 8))
         self.acc = _acc.CyclicAccumulator(self.fs_c, self.g, "cumulative",
@@ -170,8 +173,6 @@ class Dwell:
         if spec.pair:
             from atk_diffusion.detect.xcorr import CrossAccumulator
             self.xc = CrossAccumulator(self.fs_c, self.nfft)
-            self.chz_b = (StreamChannelizer(fs, 0.5 * bw, bw, probe_decimation(fs, bw), usable=0.5)
-                          if self.chz is not None else None)
         if spec.record:
             self._open_recording(rf)
         log.info("dwell: %.6f MHz, %.1f kHz, channel rate %.0f S/s, segment %d",
@@ -221,19 +222,20 @@ class Dwell:
     # -- feeding ---------------------------------------------------------------
     def feed(self, x: np.ndarray) -> None:
         x = np.asarray(x, np.complex64)
+        xb = None
         if x.ndim == 2:                                   # a coherent pair (M6)
             xb = x[1]
             x = x[0]
-            if self.xc is not None:
-                yb = self.chz_b.push(xb)[self.ci] if self.chz_b is not None else xb
-                self._pair_b = np.concatenate([getattr(self, "_pair_b", np.zeros(0, np.complex64)),
-                                               yb])
         self.t_in += x.size / float(self.spec.input_fs)
-        if self.chz is not None:
-            Y = self.chz.push(x)
-            y = Y[self.ci] if Y.shape[1] else np.zeros(0, np.complex64)
+        if self.tc is not None:
+            ys = self.tc.push([x, xb] if (xb is not None and self.tc.nel == 2) else [x])
+            y = ys[0]
+            yb = ys[1] if len(ys) > 1 else None
         else:
-            y = x
+            y, yb = x, xb
+        if self.xc is not None and yb is not None:
+            self._pair_b = np.concatenate([getattr(self, "_pair_b", np.zeros(0, np.complex64)),
+                                           yb])
         if y.size and self.xc is not None:
             pb = getattr(self, "_pair_b", np.zeros(0, np.complex64))
             m = min(y.size, pb.size)
@@ -298,6 +300,7 @@ class Dwell:
                 "channel_fs": self.fs_c, "segment": self.g.segment,
                 "center_hz": self.spec.center_hz, "bandwidth_hz": self.spec.bandwidth_hz,
                 "engine": "CPU (numpy) — one channel needs no card",
+                "channelizer": self.channelizer_words,
                 "recording": str(getattr(self, "rec_path", "")) if self.spec.record else "",
                 "recorded_bytes": self.rec_bytes, "words": words, "xcorr": xc,
                 "colour": _sig.METHOD_COLOURS["accumulated"]}

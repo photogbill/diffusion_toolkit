@@ -2420,6 +2420,26 @@ def cmd_dwell_run(ctx) -> dict:
     return res
 
 
+def cmd_dwell_pfb_referee(ctx) -> dict:
+    """Bill's PFB as the survey's channelizer: the C and card engines against
+    the numpy twin, a stream moved across them mid-flight, and each one's load
+    (cyclo.pfb.referee). Writes the report beside the toolkit (--out)."""
+    from atk_diffusion.cyclo import pfb as _pfb
+    res = _pfb.referee(float(ctx.a.seconds), float(ctx.a.fs), float(ctx.a.channel))
+    for line in res["lines"]:
+        ctx.say(line)
+    out = Path(ctx.a.out) if ctx.a.out else None
+    if out:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text("\n".join(res["lines"]) + "\n" +
+                       ("PASSED\n" if res["ok"] else "FAILED\n"), encoding="utf-8")
+        ctx.say(f"Report: {out}")
+    if not res["ok"]:
+        raise Fail("an engine disagreed with the numpy twin — see the lines above")
+    res["files"] = [str(out)] if out else []
+    return res
+
+
 def cmd_hunt_simulate(ctx) -> dict:
     import numpy as np
     from atk_diffusion.experiments.hunter_eval import score
@@ -3557,6 +3577,12 @@ def build_parser() -> argparse.ArgumentParser:
     v = s.add_parser("run", parents=[common],
                      help="park on one frequency and accumulate; IQ on stdin or scripted")
     v.add_argument("--spec", required=True, help="the dwell spec (JSON, written by ATK)")
+    v = s.add_parser("pfb-referee", parents=[common],
+                     help="Bill's PFB engines (C, card) against the numpy twin, and their load")
+    v.add_argument("--seconds", type=float, default=2.0)
+    v.add_argument("--fs", type=float, default=2.4e6)
+    v.add_argument("--channel", type=float, default=12_500.0)
+    v.add_argument("--out", default="", help="write the report here")
 
     p = sub.add_parser("vitals", parents=[common], help="CSI vital signs (I1)")
     s = p.add_subparsers(dest="sub", metavar="ACTION", required=True)
@@ -3708,6 +3734,7 @@ _COMMANDS = {
     ("products", "reach"): cmd_products_reach,
     ("hunt", "simulate"): cmd_hunt_simulate,
     ("dwell", "run"): cmd_dwell_run,
+    ("dwell", "pfb-referee"): cmd_dwell_pfb_referee,
     ("vitals", "replay"): cmd_vitals_replay,
     ("repair", "audio"): cmd_repair_audio,
     ("library", "list"): cmd_library_list,
